@@ -3,7 +3,12 @@ import { NextResponse, after } from "next/server";
 export const maxDuration = 300;
 import prisma from "../../../lib/prisma";
 import { sendWhatsAppMessage, normalizarNumero, sendWhatsAppMedia, sendTypingIndicator } from "../../../lib/whatsapp";
-import { getOrUpdateGlobalSettings } from "../../../lib/settings";
+import {
+  getOrUpdateGlobalSettings,
+  isNoChicharronToday,
+  isNoChicharronAffectedProduct,
+  removeChicharronFromDescription,
+} from "../../../lib/settings";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || "");
@@ -537,7 +542,8 @@ export async function POST(req: Request) {
           break;
         }
 
-        const { settings: globalSettings } = await getOrUpdateGlobalSettings();
+        const { settings: globalSettings, timeInfo } = await getOrUpdateGlobalSettings();
+        const noChicharronToday = isNoChicharronToday(timeInfo.todayStr);
 
         // --- SIMULATED READING TIME (First pass only) ---
         // if this was the first run of the loop, wait as if reading the collected messages
@@ -563,11 +569,18 @@ export async function POST(req: Request) {
 
         // Fresh Data fetched above already filters for isActive and isSoldOut
 
-        const menuText = products.map((p) =>
-          `- ${p.name} (${p.category}):\n` +
-          (p.description ? `  Descripción: ${p.description}\n` : "") +
-          p.sizes.map((s) => `  * ${s.name}: $${s.price}${s.isSoldOut ? " (AGOTADO - NO DISPONIBLE)" : ""}`).join('\n')
-        ).join('\n\n');
+        const menuText = products.map((p) => {
+          let description = p.description || "";
+          if (noChicharronToday && isNoChicharronAffectedProduct(p.name)) {
+            const cleanedDesc = description ? removeChicharronFromDescription(description) : "";
+            description = `${cleanedDesc ? `${cleanedDesc} ` : ""}(hoy se envía sin chicharrón; mañana vuelve a la normalidad)`;
+          }
+          return (
+            `- ${p.name} (${p.category}):\n` +
+            (description ? `  Descripción: ${description}\n` : "") +
+            p.sizes.map((s) => `  * ${s.name}: $${s.price}${s.isSoldOut ? " (AGOTADO - NO DISPONIBLE)" : ""}`).join('\n')
+          );
+        }).join('\n\n');
 
         const currentChat = await prisma.whatsAppChat.findUnique({ where: { phone: senderPhone } });
         let history: any[] = (currentChat?.history as any[]) || [];
@@ -787,6 +800,12 @@ CÁLCULO DE TOTALES Y BARRIOS DESCONOCIDOS (placeholder obligatorio):
 17. **REGLA MANDATORIA DE INTENT "ORDER"**:
    - NUNCA uses frases de confirmación de pedido o preparación (ej. "en preparación", "tu pedido llegará en", "estará listo en", "pedido confirmado", "orden registrada") si vas a responder con intent "chat".
    - Si el cliente confirmó su pedido o envió su transferencia/pago y vas a confirmarle que el pedido entra a preparación o entrega, ES OBLIGATORIO que el intent de la respuesta sea "order" Y que incluyas la lista completa de platos en 'orderData.items'.
+${noChicharronToday ? `18. **CHICHARRÓN EN ARROZ CAMPESINO Y ARROZ DE LA CASA (SOLO POR HOY)**:
+   - Por hoy, el **Arroz Campesino** y el **Arroz de la casa** no se están enviando con chicharrón; ya mañana todo vuelve a la normalidad.
+   - NO lo sueltes como un aviso formal ni un comunicado, ni lo menciones si el cliente está pidiendo otros platos o solo pide el menú.
+   - Cuando un cliente pregunte por el Arroz Campesino o el Arroz de la casa, consulte qué traen o vaya a pedir alguno de esos dos, coméntaselo de forma natural, amable y cercana antes de confirmar el pedido (por ejemplo: "Te cuento que por hoy el campesino no se está enviando con chicharrón, ya mañana vuelve a la normalidad, ¿igual te lo preparo así?" o "Solo para comentarte, hoy el arroz de la casa está saliendo sin chicharrón, mañana ya normaliza; ¿te sirve así?").
+   - Si ya se lo comentaste en la conversación y dijo que igual lo quiere así, sigue con el pedido normalmente sin repetirlo.
+   - ⚠️ SEGURIDAD ANTI-SPAM: No copies los ejemplos literales; varía siempre tus palabras para sonar natural y evitar bloqueos.` : ""}
 
 FORMATO DE SALIDA (ESTRICTO JSON):
 {

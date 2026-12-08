@@ -1,5 +1,29 @@
 import prisma from "./prisma";
 
+export const NO_CHICHARRON_DATE = "2026-12-08";
+
+export function isNoChicharronToday(todayStr?: string): boolean {
+  const currentDay = todayStr ?? getBogotaTimeInfo().todayStr;
+  return currentDay === NO_CHICHARRON_DATE;
+}
+
+export function isNoChicharronAffectedProduct(productName: string): boolean {
+  const normalized = productName
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim();
+  return normalized.includes("campesino") || normalized.includes("de la casa");
+}
+
+export function removeChicharronFromDescription(description: string): string {
+  return description
+    .replace(/,?\s*chicharr[oó]n(?![a-zA-Z])/gi, "")
+    .replace(/^,\s*/, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
 export function getBogotaTimeInfo() {
   const now = new Date();
   const bogotaStr = now.toLocaleString("es-CO", { timeZone: "America/Bogota" });
