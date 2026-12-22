@@ -9,6 +9,18 @@ import {
   isNoChicharronAffectedProduct,
   removeChicharronFromDescription,
 } from "../../../lib/settings";
+import {
+  unwrapWhatsAppMessage,
+  extractIncomingMessageContent,
+  shouldClearChatHistory,
+  getPendingOrderStateFromHistory,
+  buildOrderItemsSignature,
+  isOrderStatusQuestion,
+  isShortAcknowledgement,
+  isExplicitNewOrderRequest,
+  isStrictNewOrderConfirmationText,
+  evaluateOrderSubmissionGuard,
+} from "../../../lib/whatsapp-bot-helpers";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY || "");
@@ -344,15 +356,7 @@ export async function POST(req: Request) {
     return NextResponse.json({ status: "ok" }, { status: 200 });
   }
 
-  const getMessage = (m: any): any => {
-    if (!m) return null;
-    if (m.ephemeralMessage) return getMessage(m.ephemeralMessage.message);
-    if (m.viewOnceMessageV2) return getMessage(m.viewOnceMessageV2.message);
-    if (m.documentWithCaptionMessage) return getMessage(m.documentWithCaptionMessage.message);
-    return m;
-  };
-
-  const messageObj = getMessage(data.message);
+  const messageObj = unwrapWhatsAppMessage(data.message);
   if (!messageObj || data.message.reactionMessage) {
     return NextResponse.json({ status: "ok" }, { status: 200 });
   }
@@ -372,19 +376,19 @@ export async function POST(req: Request) {
   // Schedule heavy execution in the background so Evolution API receives an immediate 200 OK
   after(async () => {
     try {
-      let messageText = "";
-      let mediaItem: any = null;
+      const extracted = extractIncomingMessageContent(body, data, messageObj, [
+        rawRemoteJid,
+        altRemoteJid,
+        senderPhone,
+      ]);
+      const rawMessageText = extracted.rawText;
+      const messageText = extracted.messageText;
+      const mediaItem = extracted.mediaItem;
 
-      if (messageObj.conversation) messageText = messageObj.conversation;
-      else if (messageObj.extendedTextMessage) messageText = messageObj.extendedTextMessage.text;
-      else if (messageObj.imageMessage) {
-        messageText = messageObj.imageMessage.caption || "";
-        mediaItem = { type: 'image', mime: messageObj.imageMessage.mimetype, base64: null };
-      } else if (messageObj.audioMessage) {
-        mediaItem = { type: 'audio', mime: messageObj.audioMessage.mimetype, base64: null };
-      } else if (messageObj.documentMessage) {
-        messageText = messageObj.documentMessage.caption || "";
-        if (messageObj.documentMessage.mimetype?.startsWith('image')) mediaItem = { type: 'image', mime: messageObj.documentMessage.mimetype, base64: null };
+      if (extracted.quotedText) {
+        console.log(
+          `[WhatsApp Bot] Quoted message detected (${extracted.quotedAuthor}) for ${senderPhone}: "${extracted.quotedText.substring(0, 120)}"`
+        );
       }
 
       // --- FETCH BASE64 FOR MEDIA IF PRESENT ---
@@ -425,16 +429,16 @@ export async function POST(req: Request) {
 
       // --- HANDLE OUTGOING MESSAGES (fromMe) ---
       if (isFromMe) {
-        if (!messageText) return;
-        console.log(`[WhatsApp Bot] Detected outgoing from current user to ${senderPhone}: "${messageText}"`);
+        if (!rawMessageText) return;
+        console.log(`[WhatsApp Bot] Detected outgoing from current user to ${senderPhone}: "${rawMessageText}"`);
 
         const chat = await prisma.whatsAppChat.findUnique({ where: { phone: senderPhone } });
         if (chat) {
           let history = (chat.history as any[]) || [];
           // Prevent doubling if the bot just sent this in the same cycle
           const isDuplicate = history.length > 0 &&
-            (history[history.length - 1].text === messageText ||
-              history[history.length - 1].text?.includes(messageText.substring(0, 50)));
+            (history[history.length - 1].text === rawMessageText ||
+              history[history.length - 1].text?.includes(rawMessageText.substring(0, 50)));
 
           if (!isDuplicate) {
             const updatedHistory = JSON.parse(JSON.stringify([...history, { role: "model", text: messageText }].slice(-50)));
@@ -474,11 +478,11 @@ export async function POST(req: Request) {
       if (!chat) chat = await prisma.whatsAppChat.create({ data: { phone: senderPhone, history: [] } });
       const chatRealUpdatedAt = chat.updatedAt;
 
-      const ONE_MINUTE_AGO = new Date(Date.now() - 60000);
-      if ((chat as any).isProcessing && chat.updatedAt > ONE_MINUTE_AGO) return;
+      const LOCK_STALE_THRESHOLD = new Date(Date.now() - 90000);
+      if ((chat as any).isProcessing && chat.updatedAt > LOCK_STALE_THRESHOLD) return;
 
       const lockAcquired = await (prisma as any).whatsAppChat.updateMany({
-        where: { phone: senderPhone, OR: [{ isProcessing: false }, { updatedAt: { lt: ONE_MINUTE_AGO } }] },
+        where: { phone: senderPhone, OR: [{ isProcessing: false }, { updatedAt: { lt: LOCK_STALE_THRESHOLD } }] },
         data: { isProcessing: true, updatedAt: new Date() }
       });
       if (lockAcquired.count === 0) return;
@@ -519,7 +523,7 @@ export async function POST(req: Request) {
         let hasAudioInBatch = false;
 
         for (const item of bufferItems) {
-          if (item.content) aggregatedText += (aggregatedText ? "\\n" : "") + item.content;
+          if (item.content) aggregatedText += (aggregatedText ? "\n" : "") + item.content;
 
           const isAudio = item.mimeType?.startsWith('audio') || item.mimeType?.includes('audio') || false;
           if (isAudio) {
@@ -585,27 +589,36 @@ export async function POST(req: Request) {
         const currentChat = await prisma.whatsAppChat.findUnique({ where: { phone: senderPhone } });
         let history: any[] = (currentChat?.history as any[]) || [];
 
-        // --- HISTORY EXPIRATION (DAY CHANGE OR 2 HOURS) ---
-        // CRÍTICO: Usamos chatRealUpdatedAt en la primera interación porque el bloqueo (lock) de arriba sobrescribió currentChat.updatedAt a "ahora". 
-        // Si no hacemos esto, el bot piensa que SIEMPRE se acaba de actualizar y NUNCA borra historiales viejos.
+        // --- SMART HISTORY EXPIRATION (DAY CHANGE OR POST-ORDER INACTIVITY) ---
+        // CRÍTICO: Usamos chatRealUpdatedAt en la primera iteración porque el bloqueo (lock) de arriba sobrescribió currentChat.updatedAt a "ahora".
+        // Conservamos pedidos sin confirmar/programados durante el mismo día (ej: 8:48 AM -> 11:13 AM) y citas explícitas.
         const lastUpdateDate = loops === 0 ? new Date(chatRealUpdatedAt) : new Date();
         const now = new Date();
-        const lastDayStr = lastUpdateDate.toLocaleDateString("en-US", { timeZone: "America/Bogota" });
-        const currentDayStr = now.toLocaleDateString("en-US", { timeZone: "America/Bogota" });
         const lastUpdateTime = lastUpdateDate.getTime();
-        const twoHoursAgo = Date.now() - (2 * 60 * 60 * 1000);
+        const hasQuotedMessageInBatch = aggregatedText.includes("[Respondiendo al mensaje citado");
+        const historyRetention = shouldClearChatHistory({
+          lastUpdateDate,
+          now,
+          history,
+          hasQuotedMessage: hasQuotedMessageInBatch,
+        });
 
-        if (lastDayStr !== currentDayStr || lastUpdateTime < twoHoursAgo) {
-          console.log(`[WhatsApp Bot] History cleared (Day change or >2h) for ${senderPhone}.`);
+        if (historyRetention.shouldClear) {
+          console.log(`[WhatsApp Bot] History cleared (${historyRetention.reason}) for ${senderPhone}.`);
           history = [];
         }
 
-        // --- NEW: Handle Receipt Only (Phone orders) ---
-        const isOnlyReceipt = aggregatedMedia.length > 0 && aggregatedMedia.every(m => m.type === 'image') && !aggregatedText;
-        const FIFTEEN_MINS_AGO = Date.now() - (15 * 60 * 1000);
-        const isFreshConversation = history.length > 0 && lastUpdateTime > FIFTEEN_MINS_AGO;
+        const historyState = getPendingOrderStateFromHistory(history);
 
-        if (isOnlyReceipt && !isFreshConversation) {
+        // --- Handle Receipt Only (Phone orders) ---
+        // Solo tratar una imagen suelta como "Pedido Externo" si NO hay un borrador pendiente en WhatsApp hoy
+        // y pasaron >30 min desde el último mensaje. Así no se ignora a clientes que demoran 20 min en transferir.
+        const isOnlyReceipt = aggregatedMedia.length > 0 && aggregatedMedia.every(m => m.type === 'image') && !aggregatedText;
+        const THIRTY_MINS_AGO = Date.now() - (30 * 60 * 1000);
+        const isFreshConversation = history.length > 0 && lastUpdateTime > THIRTY_MINS_AGO;
+        const hasPendingWhatsAppOrder = Boolean(historyState.pendingDraftOrderData);
+
+        if (isOnlyReceipt && !isFreshConversation && !hasPendingWhatsAppOrder) {
           console.log(`[WhatsApp Bot] Detected receipt only (Phone order) for ${senderPhone}. Sending short confirmation.`);
           await sendTypingIndicator(remoteJid, 2000);
           await new Promise(r => setTimeout(r, 2000));
@@ -734,7 +747,11 @@ CÁLCULO DE TOTALES Y BARRIOS DESCONOCIDOS (placeholder obligatorio):
    - PERO, si el cliente hace un cambio (ej: "agrega una gaseosa", "mejor que sean dos") o confirma algo (ej: "ok", "listo", "perfecto"), RESPONDE OBLIGATORIAMENTE CON 1 a 4 PALABRAS CASUALES: "Dale, agregado", "Listo 👍", "Bueno", "Entendido", "Vale", "Ya quedó".
    - NUNCA repitas la información del pedido si ya la diste en el paso anterior.
    - ⚠️ SEGURIDAD (ANTI-SPAM): Es CRÍTICO que varíes estas confirmaciones cortas. Si a un cliente le dices "Listo", al siguiente dile "Dale" o "Entendido 👍", para evitar bloqueos por respuestas idénticas.
-2. **AISLAMIENTO DE PEDIDO**: Si el bot confirmó orden (intent "order"), ignora platos anteriores. Nuevo mensaje = Pedido Nuevo.
+2. **AISLAMIENTO Y SEGUIMIENTO DE PEDIDOS YA CONFIRMADOS (CRÍTICO — CERO DUPLICADOS)**:
+   - Si en el historial ya confirmaste un pedido con intent "order" (o aparece '_orderSavedId'), ESE pedido YA ESTÁ EN COCINA.
+   - Si después el cliente escribe preguntando por su pedido o haciendo seguimiento (ej: "¿ya viene?", "¿ya salió el domicilio?", "¿cuánto falta?", "¿ya está listo?", "hace una hora lo pedí", "en cuánto paso?", "gracias", "ok"), **USA OBLIGATORIAMENTE intent "chat"** y **NO incluyas 'orderData'**. JAMÁS vuelvas a emitir intent "order" para un pedido ya confirmado.
+   - Responde de forma amable, breve y natural (variando tus palabras por anti-spam), recordando el tiempo estimado (${deliveryTimeText}) o tranquilizando al cliente.
+   - SOLO inicia un pedido nuevo (y usa intent "order" al confirmarlo) si el cliente pide EXPLÍCITAMENTE un pedido adicional/nuevo (ej: "quiero hacer otro pedido", "mándame otro arroz") o cambia el pedido dentro de los primeros 5 minutos.
 3. **INVENTARIO Y PRECIOS**: ${menuText}
 3.1. **MAPEO ARROZ CHINO (SOLO APLICA AL ARROZ CHINO, NO A OTROS ARROCES)**: 
    - SOLO cuando pidan "arroz chino" específicamente, DEBES PREGUNTAR: "¿Lo deseas tradicional, con chuleta o con costilla?".
@@ -797,10 +814,16 @@ CÁLCULO DE TOTALES Y BARRIOS DESCONOCIDOS (placeholder obligatorio):
    - El horario para comer en el local con servicio a la mesa y para pedir para recoger es de **10:00 AM a 6:30 PM** (los domicilios son hasta las 6:00 PM o hasta que la administración los desactive).
    - Si el cliente pregunta por la ubicación del restaurante, indícale nuestra dirección: Calle 6 #39A-06, Entrada del barrio Rockefeller.
    - ⚠️ SEGURIDAD ANTI-SPAM: Varía SIEMPRE las palabras y la estructura de tu respuesta para mantener un tono natural y evitar bloqueos de WhatsApp.
-17. **REGLA MANDATORIA DE INTENT "ORDER"**:
-   - NUNCA uses frases de confirmación de pedido o preparación (ej. "en preparación", "tu pedido llegará en", "estará listo en", "pedido confirmado", "orden registrada") si vas a responder con intent "chat".
-   - Si el cliente confirmó su pedido o envió su transferencia/pago y vas a confirmarle que el pedido entra a preparación o entrega, ES OBLIGATORIO que el intent de la respuesta sea "order" Y que incluyas la lista completa de platos en 'orderData.items'.
-${noChicharronToday ? `18. **CHICHARRÓN EN ARROZ CAMPESINO Y ARROZ DE LA CASA (SOLO POR HOY)**:
+17. **REGLA MANDATORIA DE INTENT "ORDER" (SOLO PARA PEDIDOS NUEVOS)**:
+   - Esta regla aplica ÚNICAMENTE al confirmar un pedido NUEVO que aún NO ha sido registrado en el historial.
+   - Si el cliente acaba de confirmar un pedido NUEVO o envió su transferencia/pago y vas a confirmarle que entra a preparación, ES OBLIGATORIO que el intent sea "order" Y que incluyas la lista completa de platos en 'orderData.items'.
+   - NUNCA uses frases de registro de pedido nuevo si respondes con intent "chat".
+   - **EXCEPCIÓN OBLIGATORIA (SEGUIMIENTO)**: Si el pedido YA fue confirmado antes en la conversación (intent "order" previo) y el cliente solo pregunta "¿ya viene?", "¿ya salió?", "¿cuánto falta?" o similar, DEBES usar intent "chat" (sin 'orderData'), aunque menciones "en camino", "en preparación" o "${deliveryTimeText}".
+18. **MENSAJES CITADOS Y PEDIDOS PROGRAMADOS / A DESHORAS (CRÍTICO)**:
+   - Cuando el mensaje del cliente incluya el encabezado "[Respondiendo al mensaje citado ...: "..."]", significa que el cliente seleccionó/citó ese mensaje en WhatsApp y su respuesta se refiere DIRECTAMENTE a ese texto citado.
+   - LEE SIEMPRE el contenido citado como parte activa del pedido (plato, tamaño, hora programada como 12:00 PM, domicilio/recoger, etc.). NUNCA lo ignores ni vuelvas a preguntar qué desea pedir si el plato ya está claro en el mensaje citado o en el historial del mismo día.
+   - Si el cliente comenzó o programó un pedido más temprano (incluso en pre-apertura / a deshoras antes de las 10:00 AM) y horas después responde con los datos faltantes (ej. "un domi", nombre, teléfono, dirección, medio de pago), continúa EXACTAMENTE ese pedido conservando el plato y anotando la hora programada en 'orderData.notes' (ej. "Programado para las 12:00 PM").
+${noChicharronToday ? `19. **CHICHARRÓN EN ARROZ CAMPESINO Y ARROZ DE LA CASA (SOLO POR HOY)**:
    - Por hoy, el **Arroz Campesino** y el **Arroz de la casa** no se están enviando con chicharrón; ya mañana todo vuelve a la normalidad.
    - NO lo sueltes como un aviso formal ni un comunicado, ni lo menciones si el cliente está pidiendo otros platos o solo pide el menú.
    - Cuando un cliente pregunte por el Arroz Campesino o el Arroz de la casa, consulte qué traen o vaya a pedir alguno de esos dos, coméntaselo de forma natural, amable y cercana antes de confirmar el pedido (por ejemplo: "Te cuento que por hoy el campesino no se está enviando con chicharrón, ya mañana vuelve a la normalidad, ¿igual te lo preparo así?" o "Solo para comentarte, hoy el arroz de la casa está saliendo sin chicharrón, mañana ya normaliza; ¿te sirve así?").
@@ -844,8 +867,8 @@ FORMATO DE SALIDA (ESTRICTO JSON):
           continue;
         }
 
-        // Ensure history starts with a 'user' message and is very compact (last 6-8 turns max)
-        let safeHistory = preliminaryHistoryWithCurrentUserMessage.slice(-10).map((h: any) => ({ role: h.role, parts: [{ text: h.text }] }));
+        // Ensure history starts with a 'user' message and keeps enough context for scheduled/multi-step orders
+        let safeHistory = preliminaryHistoryWithCurrentUserMessage.slice(-14).map((h: any) => ({ role: h.role, parts: [{ text: h.text }] }));
         while (safeHistory.length > 0 && safeHistory[0].role !== "user") {
           safeHistory.shift();
         }
@@ -957,16 +980,45 @@ FORMATO DE SALIDA (ESTRICTO JSON):
             await new Promise(r => setTimeout(r, extraWait));
           }
 
-          // --- SAFEGUARDS: Check for images BEFORE sending messages ---
-          const recentHistoryHasImage = history.some((h: any) => h.text?.includes("[Imagen") || h.role === "user" && h.text?.includes("[Contenía multimedia]"));
-          const imagePresent = hasImageInBatch || recentHistoryHasImage;
-          const isTransfer = geminiResponse.orderData?.notes?.toLowerCase().includes("transfer") ||
+          // --- SAFEGUARDS: Check for images & confirmed-order boundaries BEFORE sending messages ---
+          // CRITICAL: Only count images sent AFTER the last confirmed order so an old receipt never triggers a duplicate!
+          const imagePresent = hasImageInBatch || historyState.hasImageSinceLastOrder;
+          const isStatusQuery = isOrderStatusQuestion(aggregatedText);
+          const isShortAck = isShortAcknowledgement(aggregatedText);
+          const isExplicitNewOrder = isExplicitNewOrderRequest(aggregatedText);
+          const hasPendingDraft = Boolean(historyState.pendingDraftOrderData);
+
+          const incomingAiItemsSig = buildOrderItemsSignature(geminiResponse.orderData?.items);
+          const repeatsLastConfirmedInHistory =
+            Boolean(historyState.lastConfirmedOrderSignature) &&
+            incomingAiItemsSig.length > 0 &&
+            incomingAiItemsSig === historyState.lastConfirmedOrderSignature;
+
+          // Pre-guard: If an order was ALREADY confirmed in this chat, there is NO new pending draft,
+          // and the user is asking status ("¿ya viene?", "¿ya salió?"), saying "ok/gracias", OR the AI simply
+          // re-emitted the exact same already-confirmed items without a new image or explicit new-order request:
+          // NEVER allow intent "order" (and run BEFORE Safeguard 1 so we don't wrongly ask for a receipt again!).
+          if (
+            geminiResponse.intent === "order" &&
+            historyState.hasConfirmedOrder &&
+            !hasPendingDraft &&
+            !isExplicitNewOrder &&
+            !hasImageInBatch &&
+            (isStatusQuery || isShortAck || repeatsLastConfirmedInHistory)
+          ) {
+            console.log(`[WhatsApp Bot] 🛡️ PRE-GUARD: Downgrading duplicate intent 'order' -> 'chat' for ${senderPhone} (already confirmed in history; status=${isStatusQuery}, ack=${isShortAck}, sameItems=${repeatsLastConfirmedInHistory}).`);
+            geminiResponse.intent = "chat";
+            delete geminiResponse.orderData;
+          }
+
+          const isTransfer = geminiResponse.orderData?.paymentMethod === "TRANSFER" ||
+            geminiResponse.orderData?.notes?.toLowerCase().includes("transfer") ||
             geminiResponse.orderData?.notes?.toLowerCase().includes("nequi") ||
             geminiResponse.replyText?.toLowerCase().includes("nequi") ||
             geminiResponse.replyText?.toLowerCase().includes("transferencia") ||
             geminiResponse.replyText?.toLowerCase().includes("comprobante");
 
-          // Rebuild orderData from history if Gemini confirms a payment but uses "chat" intent without repeating items.
+          // Rebuild orderData from PENDING (unsubmitted) history ONLY if Gemini confirms a payment but uses "chat" intent without repeating items.
           const isConfirmingPayment = (
             /comprobante.*(recibid[oa]|confirmad[oa]|aprobad[oa]|correct[oa]|verificad[oa]|verifiqu[eé]|list[oa]|ok)/i.test(geminiResponse.replyText || "") ||
             /transferencia.*(recibid[oa]|confirmad[oa]|aprobad[oa]|correct[oa]|verificad[oa]|ok|exitos[oa])/i.test(geminiResponse.replyText || "") ||
@@ -976,8 +1028,8 @@ FORMATO DE SALIDA (ESTRICTO JSON):
             /pago.*exitos[oa]/i.test(geminiResponse.replyText || "")
           );
 
-          // ⚠️ SAFEGUARD 1: Detect and BLOCK false/hallucinated payment confirmations if NO image has been sent
-          const hallucinatedConfirmation = isTransfer && isConfirmingPayment && !imagePresent;
+          // ⚠️ SAFEGUARD 1: Detect and BLOCK false/hallucinated payment confirmations if NO image has been sent since last order
+          const hallucinatedConfirmation = isTransfer && isConfirmingPayment && !imagePresent && !isStatusQuery;
 
           if ((geminiResponse.intent === "order" && isTransfer && !imagePresent) || hallucinatedConfirmation) {
             console.error(`[WhatsApp Bot] BLOCKING order/hallucination for ${senderPhone}: No image found.`);
@@ -993,78 +1045,42 @@ FORMATO DE SALIDA (ESTRICTO JSON):
             ];
             geminiResponse.replyText = variations[Math.floor(Math.random() * variations.length)];
           }
-          // ⚠️ RECOVERY 2: If image IS present, and bot confirms receipt, ensure intent is "order" and pull order data from history
-          else if (imagePresent && isConfirmingPayment) {
-            console.log(`[WhatsApp Bot] Bot is confirming payment via image for ${senderPhone}. Ensuring intent is 'order'.`);
-
-            // Check if current message already contains orderData with items
+          // ⚠️ RECOVERY 2: If image IS present (sent AFTER any previous confirmed order), and bot confirms receipt,
+          // ensure intent is "order" and pull ONLY unsubmitted draft orderData from history (NEVER an already-confirmed order!)
+          else if (imagePresent && isConfirmingPayment && !isStatusQuery) {
             const currentHasItems = geminiResponse.orderData && geminiResponse.orderData.items && geminiResponse.orderData.items.length > 0;
 
             if (!currentHasItems) {
-              console.log(`[WhatsApp Bot] Current response lacks items. Rescuing order from history...`);
-              let lastOrderDataInHistory: any = null;
-              for (let idx = history.length - 1; idx >= 0; idx--) {
-                const hMsg = history[idx];
-                if (hMsg.role === "model") {
-                  try {
-                    const parsed = JSON.parse(hMsg.text);
-                    if (parsed.orderData && parsed.orderData.items && parsed.orderData.items.length > 0) {
-                      lastOrderDataInHistory = parsed.orderData;
-                      console.log(`[WhatsApp Bot] Rescued orderData from history index ${idx}:`, JSON.stringify(lastOrderDataInHistory));
-                      break;
-                    }
-                  } catch (e) { }
-                }
-              }
-
-              if (lastOrderDataInHistory) {
+              if (historyState.pendingDraftOrderData) {
                 geminiResponse.intent = "order";
-                geminiResponse.orderData = lastOrderDataInHistory;
-                console.log(`[WhatsApp Bot] Corrected intent to 'order' with rescued items for ${senderPhone}.`);
+                geminiResponse.orderData = historyState.pendingDraftOrderData;
+                console.log(`[WhatsApp Bot] Rescued pending draft orderData after payment image for ${senderPhone}.`);
               } else {
-                console.warn(`[WhatsApp Bot] Payment confirmed but could not rescue orderData from history for ${senderPhone}.`);
+                console.warn(`[WhatsApp Bot] Payment confirmed but no unsubmitted draft orderData found in history for ${senderPhone}.`);
               }
-            } else {
-              // Current response already has the items in orderData
+            } else if (!historyState.hasConfirmedOrder || hasPendingDraft || isExplicitNewOrder || hasImageInBatch) {
               geminiResponse.intent = "order";
-              console.log(`[WhatsApp Bot] Keeping intent 'order' since current response has orderData for ${senderPhone}.`);
+              console.log(`[WhatsApp Bot] Keeping intent 'order' since current response has orderData and payment image for ${senderPhone}.`);
             }
           }
-          // ⚠️ RECOVERY 3: Fallback Order Rescue
-          // If Gemini responds with "chat" BUT the message text confirms order preparation/delivery,
-          // OR contains valid items in orderData, FORCE conversion to "order" to prevent missed kitchen tickets.
-          const isConfirmingOrderText = (
-            isConfirmingPayment ||
-            /pedido.*(confirmad[oa]|list[oa]|en camino|en preparación|procesad[oa])/i.test(geminiResponse.replyText || "") ||
-            /(estará|estara|llegará|llegara|llega|está|esta).*(list[oa]|preparación|preparacion|camino|minuto)/i.test(geminiResponse.replyText || "") ||
-            /en preparación|en preparacion/i.test(geminiResponse.replyText || "")
-          );
+          // ⚠️ RECOVERY 3: Fallback Order Rescue (STRICT)
+          // Only converts "chat" -> "order" for genuinely NEW unsubmitted orders — NEVER for status replies ("ya va en camino", "ya debe estar listo")
+          // and NEVER rescues items from an already-confirmed order!
+          const isStrictConfirmation = isConfirmingPayment || isStrictNewOrderConfirmationText(geminiResponse.replyText);
+          const canRescueOrder =
+            !isStatusQuery &&
+            (!isShortAck || hasPendingDraft) &&
+            (!historyState.hasConfirmedOrder || hasPendingDraft || isExplicitNewOrder);
 
-          if (geminiResponse.intent === "chat" && !hallucinatedConfirmation && isConfirmingOrderText) {
+          if (geminiResponse.intent === "chat" && !hallucinatedConfirmation && isStrictConfirmation && canRescueOrder) {
             const currentHasItems = geminiResponse.orderData && geminiResponse.orderData.items && geminiResponse.orderData.items.length > 0;
             if (currentHasItems) {
-              console.log(`[WhatsApp Bot] 🛠️ RESCUE: Converted intent 'chat' -> 'order' for ${senderPhone} (replyText contains confirmation phrasing and valid items exist).`);
+              console.log(`[WhatsApp Bot] 🛠️ RESCUE: Converted intent 'chat' -> 'order' for ${senderPhone} (strict confirmation phrasing and valid items exist).`);
               geminiResponse.intent = "order";
-            } else {
-              // Try rescuing items from history
-              let lastOrderDataInHistory: any = null;
-              for (let idx = history.length - 1; idx >= 0; idx--) {
-                const hMsg = history[idx];
-                if (hMsg.role === "model") {
-                  try {
-                    const parsed = JSON.parse(hMsg.text);
-                    if (parsed.orderData && parsed.orderData.items && parsed.orderData.items.length > 0) {
-                      lastOrderDataInHistory = parsed.orderData;
-                      break;
-                    }
-                  } catch (e) { }
-                }
-              }
-              if (lastOrderDataInHistory) {
-                geminiResponse.intent = "order";
-                geminiResponse.orderData = lastOrderDataInHistory;
-                console.log(`[WhatsApp Bot] 🛠️ RESCUE: Converted intent 'chat' -> 'order' with rescued items from history for ${senderPhone}.`);
-              }
+            } else if (historyState.pendingDraftOrderData) {
+              geminiResponse.intent = "order";
+              geminiResponse.orderData = historyState.pendingDraftOrderData;
+              console.log(`[WhatsApp Bot] 🛠️ RESCUE: Converted intent 'chat' -> 'order' with rescued pending draft from history for ${senderPhone}.`);
             }
           }
 
@@ -1263,25 +1279,56 @@ FORMATO DE SALIDA (ESTRICTO JSON):
               console.log(`[WhatsApp Bot] Server-side calc for ${senderPhone}: subtotal=${subtotal}, delivery=${calculatedDeliveryFee}, grand=${grandTotal}`);
 
               let finalOrderId: number | null = null;
+              let blockedAsDuplicate = false;
+              const incomingItemsSignature = buildOrderItemsSignature(validItems);
+
               for (let dbRetries = 0; dbRetries < 3; dbRetries++) {
                 try {
-                  // TRANSACTION 1: Create/Update the Order (the critical part)
-                  // Uses ReadCommitted instead of Serializable to avoid deadlocks
-                  // when multiple WhatsApp orders arrive simultaneously
+                  // TRANSACTION 1: Guard against duplicates + Create/Update the Order
                   await prisma.$transaction(async (tx) => {
-                    const SIX_HOURS_AGO = new Date(Date.now() - 6 * 60 * 60 * 1000);
-                    const existing = await tx.order.findFirst({
+                    const THREE_HOURS_AGO = new Date(Date.now() - 3 * 60 * 60 * 1000);
+                    const normalizedLookupPhone = String(lookupPhone || senderPhone || "Desconocido").substring(0, 50);
+                    const phoneCandidates = Array.from(
+                      new Set([normalizedLookupPhone, String(senderPhone || "").substring(0, 50)].filter(Boolean))
+                    );
+
+                    // Fetch ALL recent non-cancelled orders (including PREPARING, COMPLETED, DELIVERED, PAID)
+                    // matching either customerPhone or the WhatsApp sender tag in notes (handles @lid customers too!)
+                    const recentCustomerOrders = await tx.order.findMany({
                       where: {
-                        customerPhone: String(lookupPhone || senderPhone || "Desconocido").substring(0, 50),
-                        status: { in: ["PENDING", "PREPARING"] },
-                        createdAt: { gte: SIX_HOURS_AGO }
+                        status: { not: "CANCELLED" },
+                        createdAt: { gte: THREE_HOURS_AGO },
+                        OR: [
+                          { customerPhone: { in: phoneCandidates } },
+                          ...(senderPhone && senderPhone !== "Desconocido"
+                            ? [{ notes: { contains: `[WhatsApp: ${senderPhone}]` } }]
+                            : []),
+                        ],
                       },
                       include: { items: true },
-                      orderBy: { createdAt: 'desc' }
+                      orderBy: { createdAt: "desc" },
+                      take: 5,
                     });
 
+                    const decision = evaluateOrderSubmissionGuard({
+                      aggregatedUserText: aggregatedText,
+                      incomingItemsSignature,
+                      recentOrders: recentCustomerOrders.map((o) => ({
+                        id: o.id,
+                        status: o.status,
+                        createdAt: o.createdAt,
+                        itemsSignature: buildOrderItemsSignature(o.items),
+                      })),
+                      historyState,
+                    });
+
+                    if (decision.action === "BLOCK_DUPLICATE") {
+                      console.warn(`[WhatsApp Bot] 🛡️ DUPLICATE ORDER BLOCKED for ${senderPhone}: ${decision.reason}`);
+                      blockedAsDuplicate = true;
+                      return;
+                    }
+
                     // CRITICAL: Use ONLY the name the customer provided to the bot, never the WhatsApp profile name (pushName)
-                    // pushName is the WhatsApp profile display name and is NOT what the customer tells us
                     let name = od.customerName || `WA: ${senderPhone}`;
                     if (od.customerAddress?.toLowerCase().includes("recoger")) name = `Recoger - ${name.replace(/^Recoger - /, '')}`;
                     const finalName = String(name || "Cliente WhatsApp").substring(0, 191);
@@ -1289,59 +1336,70 @@ FORMATO DE SALIDA (ESTRICTO JSON):
                     const finalNotes = String(additionalNotes || "").substring(0, 500) || null;
                     const userIdValue = Number(user?.id) || 1;
 
-                    if (existing) {
-                      console.log(`[WhatsApp Bot] Updating existing order #${existing.id} for ${senderPhone}`);
-                      // Restore stock for old items
-                      for (const oldItem of existing.items) {
-                        const recipes = await tx.recipe.findMany({
-                          where: { productId: oldItem.productId, sizeName: oldItem.sizeName }
-                        });
-                        for (const recipe of recipes) {
-                          if (recipe.ingredientId) {
-                            await tx.ingredient.update({
-                              where: { id: recipe.ingredientId },
-                              data: { stock: { increment: Number(recipe.quantity) * Number(oldItem.quantity) } }
-                            });
+                    if (decision.action === "UPDATE_EXISTING") {
+                      const existing = recentCustomerOrders.find((o) => o.id === decision.existingOrderId);
+                      if (existing) {
+                        console.log(`[WhatsApp Bot] Updating recent PENDING order #${existing.id} for ${senderPhone}: ${decision.reason}`);
+                        // Restore stock for old items
+                        for (const oldItem of existing.items) {
+                          const recipes = await tx.recipe.findMany({
+                            where: { productId: oldItem.productId, sizeName: oldItem.sizeName }
+                          });
+                          for (const recipe of recipes) {
+                            if (recipe.ingredientId) {
+                              await tx.ingredient.update({
+                                where: { id: recipe.ingredientId },
+                                data: { stock: { increment: Number(recipe.quantity) * Number(oldItem.quantity) } }
+                              });
+                            }
                           }
                         }
+                        await tx.orderItem.deleteMany({ where: { orderId: existing.id } });
+                        const updated = await tx.order.update({
+                          where: { id: existing.id },
+                          data: {
+                            customerName: finalName,
+                            customerAddress: finalAddress,
+                            notes: finalNotes,
+                            total: Number(total) || 0,
+                            deliveryFee: Number(od.deliveryFee) || 0,
+                            source: orderSource,
+                            status: "PENDING",
+                            items: { create: validItems },
+                            updatedAt: new Date()
+                          }
+                        });
+                        finalOrderId = updated.id;
+                        return;
                       }
-                      await tx.orderItem.deleteMany({ where: { orderId: existing.id } });
-                      const updated = await tx.order.update({
-                        where: { id: existing.id },
-                        data: {
-                          customerName: finalName,
-                          customerAddress: finalAddress,
-                          notes: finalNotes,
-                          total: Number(total) || 0,
-                          deliveryFee: Number(od.deliveryFee) || 0,
-                          source: orderSource,
-                          status: "PENDING",
-                          items: { create: validItems },
-                          updatedAt: new Date()
-                        }
-                      });
-                      finalOrderId = updated.id;
-                    } else {
-                      console.log(`[WhatsApp Bot] Creating new order for ${senderPhone}`);
-                      const created = await tx.order.create({
-                        data: {
-                          userId: userIdValue,
-                          customerName: finalName,
-                          customerPhone: String(lookupPhone || senderPhone || "Desconocido").substring(0, 50),
-                          customerAddress: finalAddress,
-                          source: orderSource,
-                          status: "PENDING",
-                          total: Number(total) || 0,
-                          deliveryFee: Number(od.deliveryFee) || 0,
-                          notes: finalNotes,
-                          items: { create: validItems }
-                        }
-                      });
-                      finalOrderId = created.id;
                     }
+
+                    console.log(`[WhatsApp Bot] Creating new order for ${senderPhone}: ${decision.reason}`);
+                    const created = await tx.order.create({
+                      data: {
+                        userId: userIdValue,
+                        customerName: finalName,
+                        customerPhone: normalizedLookupPhone,
+                        customerAddress: finalAddress,
+                        source: orderSource,
+                        status: "PENDING",
+                        total: Number(total) || 0,
+                        deliveryFee: Number(od.deliveryFee) || 0,
+                        notes: finalNotes,
+                        items: { create: validItems }
+                      }
+                    });
+                    finalOrderId = created.id;
                   }, {
                     timeout: 45000
                   });
+
+                  if (blockedAsDuplicate) {
+                    geminiResponse.intent = "chat";
+                    delete geminiResponse.orderData;
+                    orderCreatedSuccessfully = true; // Intentional block, NOT a DB failure
+                    break;
+                  }
 
                   // STEP 2: Deduct stock OUTSIDE the main transaction
                   // If this fails, the order is already saved (which is what matters).
@@ -1373,6 +1431,10 @@ FORMATO DE SALIDA (ESTRICTO JSON):
                   }
 
                   orderCreatedSuccessfully = true;
+                  if (finalOrderId) {
+                    geminiResponse._orderSavedId = finalOrderId;
+                    geminiResponse._orderSavedAt = new Date().toISOString();
+                  }
                   console.log(`[WhatsApp Bot] ✅ Order #${finalOrderId} created/updated for ${senderPhone}`);
                   break; // Exit retry loop on success
                 } catch (dbError: any) {
@@ -1407,19 +1469,10 @@ FORMATO DE SALIDA (ESTRICTO JSON):
           if (geminiResponse.replyText && /\{\{(SUBTOTAL|DOMICILIO|TOTAL)\}\}/.test(geminiResponse.replyText)) {
             let chatOd = geminiResponse.orderData;
 
-            // 1. Rescatar orderData del historial si en esta respuesta la IA no lo incluyó o vino sin items
+            // 1. Rescatar orderData PENDIENTE del historial (solo después del último pedido confirmado)
             if (!chatOd || !chatOd.items || chatOd.items.length === 0) {
-              for (let idx = history.length - 1; idx >= 0; idx--) {
-                const hMsg = history[idx];
-                if (hMsg.role === "model") {
-                  try {
-                    const parsed = JSON.parse(hMsg.text);
-                    if (parsed.orderData && parsed.orderData.items && parsed.orderData.items.length > 0) {
-                      chatOd = parsed.orderData;
-                      break;
-                    }
-                  } catch (e) { }
-                }
+              if (historyState.pendingDraftOrderData) {
+                chatOd = historyState.pendingDraftOrderData;
               }
             }
 
