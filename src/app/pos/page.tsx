@@ -8,7 +8,7 @@ import { ProductCard } from "../../components/pos/ProductCard";
 import { OrderSummary } from "../../components/pos/OrderSummary";
 import { TableMap } from "../../components/pos/TableMap";
 import { DeliveryModal } from "../../components/pos/DeliveryModal";
-import { Search, Loader2, ListOrdered, PlusCircle, ShoppingCart, X, DollarSign, Smartphone, Banknote, Printer, ChefHat, ChevronLeft, CheckCircle2, ShoppingBag, Bike, MessageCircle } from "lucide-react";
+import { Search, Loader2, ListOrdered, PlusCircle, ShoppingCart, X, DollarSign, Smartphone, Banknote, Printer, ChefHat, ChevronLeft, CheckCircle2, ShoppingBag, Bike, MessageCircle, Clock } from "lucide-react";
 import { TakeawayModal } from "../../components/pos/TakeawayModal";
 import { getWhatsAppContactUrl } from "../../lib/utils";
 
@@ -799,6 +799,19 @@ function POSPageContent() {
                           <span className="font-black text-[10px] text-zinc-400 tracking-widest uppercase">Orden #{order.id}</span>
                           {order.customerName && (
                             <p className="text-xs font-bold text-zinc-700 mt-0.5">{order.customerName}</p>
+                          )}
+                          {order.createdAt && (
+                            <p className="flex items-center gap-1 text-[10px] font-bold text-zinc-400 mt-1">
+                              <Clock size={11} className="shrink-0" />
+                              <span>
+                                {new Date(order.createdAt).toLocaleTimeString("es-CO", {
+                                  hour: "2-digit",
+                                  minute: "2-digit",
+                                  hour12: true,
+                                  timeZone: "America/Bogota",
+                                })}
+                              </span>
+                            </p>
                           )}
                         </div>
                         <div className="flex items-center gap-2">
