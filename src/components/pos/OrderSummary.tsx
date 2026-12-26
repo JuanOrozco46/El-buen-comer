@@ -1,6 +1,7 @@
 import { CartItem, Table } from "../../types";
-import { ShoppingBag, Trash2, ChefHat, AlertTriangle, MessageSquare, MapPin, Truck } from "lucide-react";
+import { ShoppingBag, Trash2, ChefHat, AlertTriangle, MessageSquare, MapPin, Truck, MessageCircle } from "lucide-react";
 import { useState } from "react";
+import { getWhatsAppContactUrl } from "../../lib/utils";
 
 interface OrderSummaryProps {
   items: CartItem[];
@@ -14,6 +15,8 @@ interface OrderSummaryProps {
   isDelivery?: boolean;
   isTakeaway?: boolean;
   customerName?: string;
+  customerPhone?: string;
+  orderId?: number;
   isEditing?: boolean;
 }
 
@@ -29,11 +32,18 @@ export const OrderSummary = ({
   isDelivery,
   isTakeaway,
   customerName,
+  customerPhone,
+  orderId,
   isEditing
 }: OrderSummaryProps) => {
   const [editingNotes, setEditingNotes] = useState<string | null>(null); // e.g., "prodId-sizeId"
   const subtotal = items.reduce((sum, item) => sum + (item.size.price * item.quantity), 0);
   const total = subtotal;
+  const whatsappUrl = getWhatsAppContactUrl({
+    customerPhone,
+    customerName,
+    orderId,
+  });
 
   const handleAction = (method: string) => {
     if (isPanicActive) {
@@ -78,12 +88,26 @@ export const OrderSummary = ({
             )}
           </div>
         </div>
-        <button
-          onClick={onClearCart}
-          className="p-2 text-zinc-400 hover:text-red-400 transition-colors"
-        >
-          <Trash2 size={20} />
-        </button>
+        <div className="flex items-center gap-1">
+          {whatsappUrl && (
+            <a
+              href={whatsappUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              title="Contactar cliente por WhatsApp"
+              className="px-3 py-2 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center gap-1.5 transition-all active:scale-95"
+            >
+              <MessageCircle size={14} />
+              WA
+            </a>
+          )}
+          <button
+            onClick={onClearCart}
+            className="p-2 text-zinc-400 hover:text-red-400 transition-colors"
+          >
+            <Trash2 size={20} />
+          </button>
+        </div>
       </div>
 
       {isPanicActive && (

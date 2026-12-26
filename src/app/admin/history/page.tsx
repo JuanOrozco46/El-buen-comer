@@ -15,9 +15,11 @@ import {
   Clock,
   UtensilsCrossed,
   GlassWater,
-  TrendingUp
+  TrendingUp,
+  MessageCircle
 } from "lucide-react";
 import { FullOrder } from "../../../types";
+import { getWhatsAppContactUrl } from "../../../lib/utils";
 
 const methodLabels: Record<string, string> = {
   CASH: "Efectivo",
@@ -239,14 +241,40 @@ export default function SalesHistoryPage() {
                       </div>
                     </td>
                     <td className="px-6 py-5">
-                       <div className="flex items-center gap-3">
-                          <div className="w-8 h-8 bg-orange-100 text-orange-600 rounded-full flex items-center justify-center font-black text-xs">
-                             {order.customerName?.charAt(0) || <User size={14} />}
-                          </div>
-                          <p className="text-xs font-bold text-zinc-700 line-clamp-1 max-w-[150px]">
-                            {order.customerName || `Pedido #${order.id}`}
-                          </p>
-                       </div>
+                       {(() => {
+                         const waUrl = getWhatsAppContactUrl({
+                           customerPhone: order.customerPhone,
+                           notes: order.notes,
+                           customerName: order.customerName,
+                           orderId: order.id,
+                         });
+                         return (
+                           <div className="flex items-center gap-3">
+                             <div className="w-8 h-8 bg-orange-100 text-orange-600 rounded-full flex items-center justify-center font-black text-xs shrink-0">
+                               {order.customerName?.charAt(0) || <User size={14} />}
+                             </div>
+                             <div className="min-w-0">
+                               <p className="text-xs font-bold text-zinc-700 line-clamp-1 max-w-[150px]">
+                                 {order.customerName || `Pedido #${order.id}`}
+                               </p>
+                               {order.customerPhone && (
+                                 <p className="text-[10px] font-semibold text-zinc-400">{order.customerPhone}</p>
+                               )}
+                             </div>
+                             {waUrl && (
+                               <a
+                                 href={waUrl}
+                                 target="_blank"
+                                 rel="noopener noreferrer"
+                                 title="Contactar cliente por WhatsApp"
+                                 className="p-2 bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl transition-all active:scale-95 shrink-0"
+                               >
+                                 <MessageCircle size={14} />
+                               </a>
+                             )}
+                           </div>
+                         );
+                       })()}
                     </td>
                     <td className="px-6 py-5">
                       <p className="text-xs font-bold text-zinc-700">

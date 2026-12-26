@@ -8,8 +8,9 @@ import { ProductCard } from "../../components/pos/ProductCard";
 import { OrderSummary } from "../../components/pos/OrderSummary";
 import { TableMap } from "../../components/pos/TableMap";
 import { DeliveryModal } from "../../components/pos/DeliveryModal";
-import { Search, Loader2, ListOrdered, PlusCircle, ShoppingCart, X, DollarSign, Smartphone, Banknote, Printer, ChefHat, ChevronLeft, CheckCircle2, ShoppingBag, Bike } from "lucide-react";
+import { Search, Loader2, ListOrdered, PlusCircle, ShoppingCart, X, DollarSign, Smartphone, Banknote, Printer, ChefHat, ChevronLeft, CheckCircle2, ShoppingBag, Bike, MessageCircle } from "lucide-react";
 import { TakeawayModal } from "../../components/pos/TakeawayModal";
+import { getWhatsAppContactUrl } from "../../lib/utils";
 
 function POSPageContent() {
   const { data: session, status } = useSession();
@@ -303,8 +304,8 @@ function POSPageContent() {
         }
       }
       
-      // If it's a delivery/takeaway, set the specific data for the summary
-      if (orderData.source === 'DELIVERY') {
+      // If it's a delivery/whatsapp/takeaway, set the specific data for the summary
+      if (orderData.source === 'DELIVERY' || orderData.source === 'WHATSAPP') {
         setDeliveryData({ 
           name: orderData.customerName || "", 
           phone: orderData.customerPhone || "", 
@@ -846,12 +847,39 @@ function POSPageContent() {
                       </ul>
 
                       <div className="border-t border-zinc-100 pt-4 mt-auto">
-                        {order.customerPhone && (
-                          <div className="flex items-center gap-2 mb-3 text-zinc-500">
-                             <Smartphone size={14} />
-                             <span className="text-[10px] font-bold">{order.customerPhone}</span>
-                          </div>
-                        )}
+                        {(() => {
+                          const waUrl = getWhatsAppContactUrl({
+                            customerPhone: order.customerPhone,
+                            notes: order.notes,
+                            customerName: order.customerName,
+                            orderId: order.id,
+                          });
+                          if (!order.customerPhone && !waUrl) return null;
+                          return (
+                            <div className="flex items-center justify-between gap-2 mb-3">
+                              {order.customerPhone ? (
+                                <div className="flex items-center gap-1.5 text-zinc-500 min-w-0">
+                                  <Smartphone size={14} className="shrink-0" />
+                                  <span className="text-[10px] font-bold truncate">{order.customerPhone}</span>
+                                </div>
+                              ) : (
+                                <div />
+                              )}
+                              {waUrl && (
+                                <a
+                                  href={waUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title="Abrir chat directo con el cliente en WhatsApp"
+                                  className="shrink-0 bg-emerald-500 hover:bg-emerald-600 text-white px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center gap-1.5 shadow-sm transition-all active:scale-95"
+                                >
+                                  <MessageCircle size={13} />
+                                  WhatsApp
+                                </a>
+                              )}
+                            </div>
+                          );
+                        })()}
                         <div className="flex justify-between items-end mb-4">
                           <div>
                             <p className="text-[9px] font-black uppercase text-zinc-400 tracking-widest mb-1">Total a Cobrar</p>
@@ -929,6 +957,8 @@ function POSPageContent() {
                 isDelivery={!!deliveryData}
                 isTakeaway={!!takeawayData}
                 customerName={takeawayData?.name || deliveryData?.name || ""}
+                customerPhone={takeawayData?.phone || deliveryData?.phone || ""}
+                orderId={editOrderId || undefined}
                 isEditing={!!editOrderId}
               />
             </div>
