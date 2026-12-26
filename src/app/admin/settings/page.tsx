@@ -17,7 +17,8 @@ import {
   Send,
   QrCode,
   RefreshCw,
-  Clock
+  Clock,
+  PhoneOff
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 
@@ -56,6 +57,9 @@ export default function SettingsPage() {
   const [waTestNumber, setWaTestNumber] = useState("");
   const [waTestMessage, setWaTestMessage] = useState("Prueba desde el Panel Admin 🍚");
   const [waTestSending, setWaTestSending] = useState(false);
+  const [waRejectCalls, setWaRejectCalls] = useState(false);
+  const [waCallWebhook, setWaCallWebhook] = useState(false);
+  const [waUpdatingCalls, setWaUpdatingCalls] = useState(false);
 
   useEffect(() => {
     if (status === "unauthenticated") router.push("/login");
@@ -113,7 +117,36 @@ export default function SettingsPage() {
       const data = await res.json();
       setWaStatus(data.status || "NOT_CONFIGURED");
       setWaInstanceName(data.instanceName || "");
+      setWaRejectCalls(Boolean(data.rejectCallEnabled));
+      setWaCallWebhook(Boolean(data.callWebhookEnabled));
     } catch { setWaStatus("ERROR"); }
+  };
+
+  const handleToggleCallRejection = async (enable: boolean) => {
+    setWaUpdatingCalls(true);
+    try {
+      const res = await fetch("/api/admin/whatsapp", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ rejectCall: enable, appUrl: window.location.origin }),
+      });
+      const data = await res.json();
+      if (data.success) {
+        setWaRejectCalls(Boolean(data.rejectCallEnabled));
+        setWaCallWebhook(Boolean(data.callWebhookEnabled));
+        alert(
+          enable
+            ? "✅ Rechazo automático de llamadas activado (sin reiniciar la conexión de WhatsApp)."
+            : "Rechazo automático de llamadas desactivado."
+        );
+      } else {
+        alert(`Error: ${data.error || "No se pudo actualizar la configuración de llamadas."}`);
+      }
+    } catch {
+      alert("Error de conexión al configurar el rechazo de llamadas.");
+    } finally {
+      setWaUpdatingCalls(false);
+    }
   };
 
   const handleWaInit = async () => {
@@ -706,6 +739,53 @@ export default function SettingsPage() {
 EVOLUTION_API_KEY=tu-api-key
 EVOLUTION_INSTANCE_NAME=arroceria`}
                     </pre>
+                  </div>
+                )}
+
+                {/* Automatic Call Rejection (Anti-Blocking) */}
+                {waStatus !== "NOT_CONFIGURED" && (
+                  <div className="mt-8 pt-8 border-t border-zinc-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="flex items-start gap-4">
+                      <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 border ${
+                        waRejectCalls && waCallWebhook
+                          ? "bg-emerald-50 text-emerald-600 border-emerald-100"
+                          : "bg-zinc-100 text-zinc-500 border-zinc-200"
+                      }`}>
+                        <PhoneOff size={22} />
+                      </div>
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <p className="font-black text-zinc-900 uppercase tracking-widest text-xs">
+                            Rechazo Automático de Llamadas
+                          </p>
+                          <span className={`px-2.5 py-0.5 rounded-lg text-[9px] font-black uppercase tracking-widest ${
+                            waRejectCalls && waCallWebhook
+                              ? "bg-emerald-50 text-emerald-600 border border-emerald-200"
+                              : "bg-amber-50 text-amber-600 border border-amber-200"
+                          }`}>
+                            {waRejectCalls && waCallWebhook ? "Activo" : "Pendiente activar"}
+                          </span>
+                        </div>
+                        <p className="text-xs text-zinc-500 font-medium mt-1 max-w-lg">
+                          Cuelga automáticamente las llamadas de WhatsApp y envía un aviso educado y aleatorio indicando que solo atendemos pedidos escritos (máx. 1 aviso cada 15 min por cliente, con retraso humano y sin reiniciar WhatsApp).
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => handleToggleCallRejection(!(waRejectCalls && waCallWebhook))}
+                      disabled={waUpdatingCalls}
+                      className={`shrink-0 px-6 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all active:scale-95 disabled:opacity-50 ${
+                        waRejectCalls && waCallWebhook
+                          ? "bg-zinc-100 text-zinc-600 hover:bg-zinc-200"
+                          : "bg-emerald-600 text-white hover:bg-emerald-500 shadow-lg shadow-emerald-600/20"
+                      }`}
+                    >
+                      {waUpdatingCalls
+                        ? "Aplicando..."
+                        : waRejectCalls && waCallWebhook
+                        ? "Desactivar"
+                        : "Activar Ahora"}
+                    </button>
                   </div>
                 )}
               </div>

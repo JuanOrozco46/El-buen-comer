@@ -632,3 +632,156 @@ export function evaluateOrderSubmissionGuard(params: {
     reason: "Legitimate new order submission",
   };
 }
+
+// =============================================================================
+// WHATSAPP CALL REJECTION HELPERS (ANTI-BLOCKING)
+// =============================================================================
+
+export interface ExtractedCallEvent {
+  callId: string;
+  remoteJid: string;
+  status: string;
+  isGroup: boolean;
+  isVideo: boolean;
+  offline: boolean;
+}
+
+/**
+ * Extracts and normalizes an incoming Evolution API / Baileys CALL webhook payload.
+ * Returns null if the payload is not a CALL event or lacks a valid caller JID.
+ */
+export function extractIncomingCallEvent(body: any): ExtractedCallEvent | null {
+  const eventType = String(body?.event || "").toLowerCase();
+  if (eventType !== "call" && eventType !== "calls.upsert" && eventType !== "call.upsert") {
+    return null;
+  }
+
+  const rawData = Array.isArray(body?.data) ? body.data[0] : body?.data;
+  if (!rawData || typeof rawData !== "object") return null;
+
+  const rawFrom: string =
+    rawData.from || rawData.chatId || rawData.callerJid || rawData.remoteJid || "";
+  const altFrom: string =
+    rawData.fromAlt || rawData.chatIdAlt || rawData.remoteJidAlt || rawData.senderPn || "";
+  const remoteJid = rawFrom.endsWith("@lid") && altFrom ? altFrom : rawFrom;
+
+  if (!remoteJid) return null;
+
+  const status = String(rawData.status || "").toLowerCase().trim();
+  const isGroup = Boolean(rawData.isGroup || remoteJid.endsWith("@g.us"));
+  const isVideo = Boolean(rawData.isVideo);
+  const offline = Boolean(rawData.offline);
+  const callId = String(rawData.id || `${remoteJid}:${rawData.date || Date.now()}`);
+
+  return {
+    callId,
+    remoteJid,
+    status,
+    isGroup,
+    isVideo,
+    offline,
+  };
+}
+
+/**
+ * Returns true if the call status represents an incoming ring/rejection we should handle
+ * (ignores terminate, timeout, accept, and offline missed calls).
+ */
+export function shouldRespondToCallEvent(call: ExtractedCallEvent): boolean {
+  if (call.isGroup) return false;
+  if (call.offline) return false;
+  return call.status === "offer" || call.status === "ringing" || call.status === "reject";
+}
+
+/**
+ * Checks chat history (persisted in DB across serverless instances) to see whether
+ * a call-rejection reply was already sent to this user within the cooldown window.
+ */
+export function hasRecentCallReplyInHistory(
+  history: HistoryEntry[] | null | undefined,
+  cooldownMs: number = 15 * 60 * 1000,
+  nowMs: number = Date.now()
+): boolean {
+  if (!Array.isArray(history) || history.length === 0) return false;
+
+  for (let i = history.length - 1; i >= 0; i--) {
+    const h = history[i];
+    if (h?.role === "model" && typeof h.text === "string") {
+      try {
+        const parsed = JSON.parse(h.text);
+        if (parsed?._callReplyAt) {
+          const ts = Date.parse(parsed._callReplyAt);
+          if (!Number.isNaN(ts) && nowMs - ts < cooldownMs) {
+            return true;
+          }
+          return false;
+        }
+      } catch {
+        // Ignore plain-text entries
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Generates a polite, human, highly varied message informing the caller that
+ * calls are not answered and orders are taken via written WhatsApp messages only.
+ * Combinatorial variations prevent WhatsApp spam detection.
+ */
+export function getCallRejectionMessage(options?: {
+  isPanicModeActive?: boolean;
+  isClosed?: boolean;
+}): string {
+  const intros = [
+    "¡Hola! Qué pena contigo,",
+    "Hola, mil disculpas,",
+    "¡Hola! Disculpa la molestia,",
+    "Hola, un gusto saludarte.",
+    "¡Buenas! Qué pena contigo,",
+    "Hola, disculpa que no podamos contestar,",
+    "¡Hola! Gracias por comunicarte con El Buen Comer.",
+    "Hola, qué pena no poder atender tu llamada.",
+  ];
+
+  const explanations = [
+    "por esta línea no atendemos llamadas, únicamente recibimos pedidos escritos por WhatsApp.",
+    "en este número no podemos contestar llamadas, solo tomamos pedidos por mensaje de WhatsApp.",
+    "por este medio no recibimos llamadas telefónicas ni de WhatsApp, solo atendemos pedidos por chat escrito.",
+    "no tenemos habilitada la atención por llamadas, aquí solo tomamos pedidos escritos por WhatsApp.",
+    "esta línea es exclusiva para pedidos por mensaje escrito en WhatsApp y no atendemos llamadas.",
+    "por aquí no atendemos llamadas, únicamente gestionamos los pedidos por mensaje de texto en WhatsApp.",
+  ];
+
+  const actions = options?.isPanicModeActive
+    ? [
+        "En este momento además estamos pausados por alta demanda, así que escríbenos más tardecito por texto y con mucho gusto te atendemos.",
+        "Justo ahora estamos al tope de capacidad; porfa escríbenos un mensaje más tardecito y apenas reactivemos te colaboramos.",
+      ]
+    : options?.isClosed
+      ? [
+          "Nuestro horario de atención es de 10:00 AM a 6:30 PM (domicilios hasta las 6:00 PM); cuando gustes nos escribes tu pedido por texto aquí mismo.",
+          "En horario de servicio (10:00 AM a 6:30 PM, domicilios hasta las 6:00 PM) nos puedes escribir tu pedido por texto y con gusto te atendemos.",
+        ]
+      : [
+          "Escríbenos por aquí en un mensaje de texto lo que deseas pedir y con mucho gusto te atendemos.",
+          "Por favor déjanos tu pedido o consulta por escrito en este chat y ya mismo te colaboramos.",
+          "Si nos escribes tu pedido por texto aquí mismo, te atendemos con todo gusto.",
+          "Cuéntanos por mensaje escrito qué te gustaría pedir hoy y de una te ayudamos.",
+          "Envíanos tu pedido por texto en este chat y con gusto lo tomamos de inmediato.",
+        ];
+
+  const emojis = [" 🙏", " 😊", " 📲", " ✍️", " 🍚", " 😉", ""];
+
+  const closings = [
+    " ¡Muchas gracias por tu comprensión!",
+    " ¡Quedamos súper atentos!",
+    " ¡Mil gracias!",
+    " ¡Quedo atento a tu mensaje!",
+    " ¡Gracias por entendernos!",
+    "",
+  ];
+
+  const pick = (arr: string[]) => arr[Math.floor(Math.random() * arr.length)];
+  return `${pick(intros)} ${pick(explanations)} ${pick(actions)}${pick(emojis)}${pick(closings)}`.trim();
+}

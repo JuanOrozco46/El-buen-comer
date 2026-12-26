@@ -20,6 +20,10 @@ import {
   isExplicitNewOrderRequest,
   isStrictNewOrderConfirmationText,
   evaluateOrderSubmissionGuard,
+  extractIncomingCallEvent,
+  shouldRespondToCallEvent,
+  hasRecentCallReplyInHistory,
+  getCallRejectionMessage,
 } from "../../../lib/whatsapp-bot-helpers";
 import { GoogleGenerativeAI } from "@google/generative-ai";
 
@@ -170,6 +174,34 @@ const userPanicReplies: Record<string, { count: number, lastTime: number }> = {}
 const userMessageTimestamps: Record<string, number[]> = {};
 const NORMAL_MAX_MESSAGES_PER_WINDOW = 8; // Max messages per user in window
 const NORMAL_RATE_WINDOW = 2 * 60 * 1000; // 2-minute sliding window
+
+// Call rejection anti-blocking protections:
+// - Idempotency cache by callId (prevents duplicate replies across offer/reject events)
+// - 15-minute per-user cooldown (also checked against DB history for serverless consistency)
+// - Global max 8 call replies/min so spam call waves never trigger a WhatsApp ban
+const processedCallIds = new Map<string, number>();
+const CALL_ID_TTL_MS = 15 * 60 * 1000;
+const CALL_USER_COOLDOWN_MS = 15 * 60 * 1000;
+const CALL_MAX_REPLIES_PER_MINUTE = 8;
+let callReplyTimestamps: number[] = [];
+const userCallLastReply: Record<string, number> = {};
+
+function isDuplicateCallId(callId: string | undefined | null): boolean {
+  if (!callId) return false;
+  const now = Date.now();
+  for (const [id, ts] of processedCallIds.entries()) {
+    if (now - ts > CALL_ID_TTL_MS) {
+      processedCallIds.delete(id);
+    }
+  }
+  if (processedCallIds.has(callId)) return true;
+  if (processedCallIds.size >= 1000) {
+    const oldest = processedCallIds.keys().next().value;
+    if (oldest) processedCallIds.delete(oldest);
+  }
+  processedCallIds.set(callId, now);
+  return false;
+}
 
 // In-memory idempotency cache using key.id to prevent duplicate webhook processing on Evolution API retries
 const processedMessageIds = new Map<string, number>();
@@ -371,6 +403,127 @@ export async function POST(req: Request) {
   if (eventType === "connection.update" || eventType === "connection_update") {
     // Acknowledge only: Evolution manages reconnections. Restarting from this
     // webhook can replace an active socket and create a reconnect feedback loop.
+    return NextResponse.json({ status: "ok" }, { status: 200 });
+  }
+
+  // === INCOMING WHATSAPP CALL HANDLER (ANTI-BLOCKING) ===
+  // Evolution API hangs up immediately via rejectCall:true (with msgCall:"" empty),
+  // and this webhook sends ONE polite, varied, human-timed message per caller every 15 min.
+  const incomingCall = extractIncomingCallEvent(body);
+  if (incomingCall) {
+    if (!shouldRespondToCallEvent(incomingCall)) {
+      console.log(
+        `[WhatsApp Call] Ignored call event (status=${incomingCall.status}, group=${incomingCall.isGroup}, offline=${incomingCall.offline})`
+      );
+      return NextResponse.json({ status: "ok" }, { status: 200 });
+    }
+
+    if (isDuplicateCallId(incomingCall.callId)) {
+      console.log(`[WhatsApp Call] Ignored duplicate call event (callId=${incomingCall.callId})`);
+      return NextResponse.json({ status: "ok" }, { status: 200 });
+    }
+
+    const callRemoteJid = incomingCall.remoteJid;
+    const callRawPhone = callRemoteJid.replace(/@s\.whatsapp\.net|@g\.us/, "");
+    const callSenderPhone = normalizarNumero(callRawPhone) || "Desconocido";
+
+    after(async () => {
+      try {
+        const nowMs = Date.now();
+
+        // 1. In-memory per-user cooldown (15 min)
+        if (userCallLastReply[callSenderPhone] && nowMs - userCallLastReply[callSenderPhone] < CALL_USER_COOLDOWN_MS) {
+          console.log(`[WhatsApp Call] Cooldown active (in-memory) for ${callSenderPhone}. Skipping reply.`);
+          return;
+        }
+
+        // 2. Global call-reply rate limit (max 8/min)
+        callReplyTimestamps = callReplyTimestamps.filter((t) => nowMs - t < 60000);
+        if (callReplyTimestamps.length >= CALL_MAX_REPLIES_PER_MINUTE) {
+          console.warn(`[WhatsApp Call] Global call reply rate limit reached. Skipping reply to ${callSenderPhone}.`);
+          return;
+        }
+
+        // 3. DB-backed per-user cooldown (15 min across serverless instances)
+        let chat = await prisma.whatsAppChat.findUnique({ where: { phone: callSenderPhone } });
+        if (!chat) {
+          chat = await prisma.whatsAppChat.create({ data: { phone: callSenderPhone, history: [] } });
+        }
+        const existingHistory = (chat.history as any[]) || [];
+        if (hasRecentCallReplyInHistory(existingHistory, CALL_USER_COOLDOWN_MS, nowMs)) {
+          console.log(`[WhatsApp Call] Cooldown active (DB history) for ${callSenderPhone}. Skipping reply.`);
+          userCallLastReply[callSenderPhone] = nowMs;
+          return;
+        }
+
+        // Mark cooldown early to avoid parallel redial race within same container
+        userCallLastReply[callSenderPhone] = nowMs;
+
+        // 4. Check current restaurant status (panic / schedule) to keep message accurate
+        const { settings: globalSettings, timeInfo } = await getOrUpdateGlobalSettings();
+        const isClosed = timeInfo.timeValue < 10 || timeInfo.timeValue >= 18.5;
+        const replyText = getCallRejectionMessage({
+          isPanicModeActive: Boolean(globalSettings?.isPanicModeActive),
+          isClosed,
+        });
+
+        // 5. Human-like pause after call hangup (3.0s - 6.0s)
+        const postHangupDelay = Math.floor(Math.random() * 3000) + 3000;
+        console.log(`[WhatsApp Call] Waiting ${postHangupDelay}ms after hangup before typing to ${callSenderPhone}...`);
+        await new Promise((r) => setTimeout(r, postHangupDelay));
+
+        // 6. Respect global inter-user queue
+        const nowQueue = Date.now();
+        const sinceLastGlobal = nowQueue - lastGlobalReplyTime;
+        if (sinceLastGlobal < MIN_INTER_USER_DELAY) {
+          const queueWait = MIN_INTER_USER_DELAY - sinceLastGlobal + Math.floor(Math.random() * 2000);
+          console.log(`[WhatsApp Call] Global queue: waiting ${queueWait}ms before replying to ${callSenderPhone}`);
+          await new Promise((r) => setTimeout(r, queueWait));
+        }
+
+        // 7. Realistic typing indicator (2.5s - 5.0s)
+        const typingDuration = Math.min(5000, Math.floor(Math.random() * 1500) + 2000 + replyText.length * 15);
+        await sendTypingIndicator(callRemoteJid, typingDuration);
+        await new Promise((r) => setTimeout(r, typingDuration));
+
+        // 8. Send polite varied message
+        const sent = await sendWhatsAppMessage(callRemoteJid, replyText);
+        if (sent) {
+          const sentAt = Date.now();
+          lastGlobalReplyTime = sentAt;
+          userCallLastReply[callSenderPhone] = sentAt;
+          callReplyTimestamps.push(sentAt);
+
+          // 9. Persist in chat history for serverless cooldown & conversation continuity
+          const freshChat = await prisma.whatsAppChat.findUnique({ where: { phone: callSenderPhone } });
+          const currentHistory = (freshChat?.history as any[]) || existingHistory;
+          const updatedHistory = JSON.parse(
+            JSON.stringify(
+              [
+                ...currentHistory,
+                { role: "user", text: "[El cliente intentó hacer una llamada por WhatsApp (rechazada automáticamente)]" },
+                {
+                  role: "model",
+                  text: JSON.stringify({
+                    intent: "chat",
+                    replyText,
+                    _callReplyAt: new Date(sentAt).toISOString(),
+                  }),
+                },
+              ].slice(-50)
+            )
+          );
+          await prisma.whatsAppChat.update({
+            where: { phone: callSenderPhone },
+            data: { history: updatedHistory, updatedAt: new Date() },
+          });
+          console.log(`[WhatsApp Call] Polite rejection sent and logged for ${callSenderPhone}`);
+        }
+      } catch (callErr: any) {
+        console.error(`[WhatsApp Call] Error handling incoming call from ${callSenderPhone}:`, callErr.message);
+      }
+    });
+
     return NextResponse.json({ status: "ok" }, { status: 200 });
   }
 
