@@ -5,6 +5,7 @@ import { useSession } from "next-auth/react";
 import { useRouter } from "next/navigation";
 import { FullOrder } from "../../types";
 import { ChefHat, Info, AlertTriangle } from "lucide-react";
+import { getVisibleOrderNotes } from "../../lib/utils";
 
 export default function KitchenPage() {
   const { data: session, status } = useSession();
@@ -158,9 +159,10 @@ export default function KitchenPage() {
                         {order.customerName ? order.customerName : "Mostrador"}
                       </p>
                     </div>
-                    {order.notes && (
-                      <div className="mt-1 p-2 bg-orange-600/20 border border-orange-600/40 rounded-xl">
-                        <p className="text-[10px] font-black text-orange-500 uppercase tracking-[0.2em]">{order.notes}</p>
+                    {getVisibleOrderNotes(order.notes) && (
+                      <div className="mt-1 p-2.5 bg-orange-600/20 border border-orange-500/60 rounded-xl">
+                        <p className="text-[9px] font-black text-orange-400 uppercase tracking-[0.2em] mb-0.5">Indicaciones importantes:</p>
+                        <p className="text-xs font-black text-orange-100 whitespace-pre-line">{getVisibleOrderNotes(order.notes)}</p>
                       </div>
                     )}
                   </div>

@@ -34,7 +34,7 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
     if (isNaN(orderId)) return NextResponse.json({ error: "ID inválido" }, { status: 400 });
 
     const body = await req.json();
-    const { status, paymentMethod, splitPayments, items, total, tableId } = body;
+    const { status, paymentMethod, splitPayments, items, total, tableId, notes } = body;
 
     // Use a transaction to ensure atomic updates
     const updatedOrder = await prisma.$transaction(async (tx) => {
@@ -110,6 +110,7 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
           status: status || existingOrder.status,
           total: total !== undefined ? Number(total) : existingOrder.total,
           tableId: tableId !== undefined ? (tableId === null ? null : Number(tableId)) : existingOrder.tableId,
+          notes: notes !== undefined ? (notes || null) : existingOrder.notes,
           updatedAt: new Date(),
         },
       });

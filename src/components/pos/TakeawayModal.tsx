@@ -1,12 +1,13 @@
 "use client";
 
 import { useState } from "react";
-import { X, ShoppingBag, User, Phone, Smartphone } from "lucide-react";
+import { X, ShoppingBag, User, Phone, Smartphone, StickyNote } from "lucide-react";
 
 interface TakeawayData {
   name: string;
   phone: string;
   method: string;
+  notes?: string;
   splitCash?: number;
   splitTransfer?: number;
 }
@@ -21,6 +22,7 @@ export function TakeawayModal({ onCancel, onConfirm }: Props) {
     name: "",
     phone: "",
     method: "EFECTIVO", // Default
+    notes: "",
     splitCash: 0,
     splitTransfer: 0
   });
@@ -84,6 +86,20 @@ export function TakeawayModal({ onCancel, onConfirm }: Props) {
           </div>
 
 
+
+          <div className="space-y-2">
+            <label className="text-[10px] font-black uppercase tracking-widest text-zinc-400 ml-2">Indicaciones Importantes (Opcional)</label>
+            <div className="relative">
+              <StickyNote className="absolute left-5 top-4 text-zinc-400" size={20} />
+              <textarea
+                rows={2}
+                className="w-full bg-zinc-50 border border-zinc-200 rounded-3xl py-3.5 pl-14 pr-6 font-bold text-zinc-900 focus:outline-none focus:ring-4 focus:ring-purple-500/10 focus:border-purple-500 transition-all text-sm resize-none"
+                placeholder="Ej. Para las 12:00 PM, sin cebolla, empacar aparte..."
+                value={data.notes || ""}
+                onChange={(e) => setData({ ...data, notes: e.target.value })}
+              />
+            </div>
+          </div>
 
           <button
             type="submit"

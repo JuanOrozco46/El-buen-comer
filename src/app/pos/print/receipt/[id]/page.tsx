@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { Loader2, Printer, CheckCircle2 } from "lucide-react";
+import { getVisibleOrderNotes } from "../../../../../lib/utils";
 
 export default function CustomerReceiptPage() {
   const { id } = useParams();
@@ -183,7 +184,7 @@ export default function CustomerReceiptPage() {
                 {order.customerName && <div className="flex justify-between"><span>CLI:</span><span className="font-black text-right">{order.customerName}</span></div>}
                 {order.customerPhone && <div className="flex justify-between"><span>TEL:</span><span className="font-black text-right">{order.customerPhone.startsWith('57') && order.customerPhone.length > 10 ? order.customerPhone.substring(2) : order.customerPhone}</span></div>}
                 {order.customerAddress && <div className="flex flex-col"><span className="underline">DIR:</span><span className="font-black text-right break-words">{order.customerAddress}</span></div>}
-                {order.notes && <div className="flex flex-col"><span className="underline">NOTA:</span><span className="font-black text-right break-words text-black">{order.notes}</span></div>}
+                {getVisibleOrderNotes(order.notes) && <div className="flex flex-col"><span className="underline">NOTA:</span><span className="font-black text-right break-words text-black">{getVisibleOrderNotes(order.notes)}</span></div>}
               </div>
             )}
           </div>

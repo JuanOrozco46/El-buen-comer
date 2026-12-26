@@ -8,9 +8,9 @@ import { ProductCard } from "../../components/pos/ProductCard";
 import { OrderSummary } from "../../components/pos/OrderSummary";
 import { TableMap } from "../../components/pos/TableMap";
 import { DeliveryModal } from "../../components/pos/DeliveryModal";
-import { Search, Loader2, ListOrdered, PlusCircle, ShoppingCart, X, DollarSign, Smartphone, Banknote, Printer, ChefHat, ChevronLeft, CheckCircle2, ShoppingBag, Bike, MessageCircle, Clock } from "lucide-react";
+import { Search, Loader2, ListOrdered, PlusCircle, ShoppingCart, X, DollarSign, Smartphone, Banknote, Printer, ChefHat, ChevronLeft, CheckCircle2, ShoppingBag, Bike, MessageCircle, Clock, StickyNote, Pencil, Check } from "lucide-react";
 import { TakeawayModal } from "../../components/pos/TakeawayModal";
-import { getWhatsAppContactUrl } from "../../lib/utils";
+import { getWhatsAppContactUrl, getVisibleOrderNotes, mergeOrderNotesPreservingTags } from "../../lib/utils";
 
 function POSPageContent() {
   const { data: session, status } = useSession();
@@ -48,11 +48,16 @@ function POSPageContent() {
   const [splitTransfer, setSplitTransfer] = useState("");
 
   const [showDeliveryModal, setShowDeliveryModal] = useState(false);
-  const [deliveryData, setDeliveryData] = useState<{name: string, phone: string, address: string, method: string, fee: number} | null>(null);
+  const [deliveryData, setDeliveryData] = useState<{name: string, phone: string, address: string, method: string, fee: number, notes?: string} | null>(null);
 
   // Takeaway state
   const [showTakeawayModal, setShowTakeawayModal] = useState(false);
-  const [takeawayData, setTakeawayData] = useState<{name: string, phone: string, method: string} | null>(null);
+  const [takeawayData, setTakeawayData] = useState<{name: string, phone: string, method: string, notes?: string} | null>(null);
+
+  // Inline note editing state on active order cards
+  const [editingNoteOrderId, setEditingNoteOrderId] = useState<number | null>(null);
+  const [editingNoteValue, setEditingNoteValue] = useState("");
+  const [savingNoteOrderId, setSavingNoteOrderId] = useState<number | null>(null);
 
   // Receipt prompt modal
   const [receiptModal, setReceiptModal] = useState<{ orderId: number; paidWith?: string; change?: string } | null>(null);
@@ -216,13 +221,17 @@ function POSPageContent() {
       // Real total for the restaurant is just subtotal
       const total = subtotal;
 
+      const manualNotes = (deliveryData?.notes || takeawayData?.notes || "").trim();
+      const paymentNote = deliveryData?.method ? `PAGO: ${deliveryData.method}` : "";
+      const combinedNotes = [manualNotes, paymentNote].filter(Boolean).join(" | ") || null;
+
       const orderData = {
         source: takeawayData ? OrderSource.TAKEAWAY : (deliveryData ? OrderSource.DELIVERY : OrderSource.POS),
         tableId: selectedTable ? (selectedTable.id === 0 ? null : selectedTable.id) : null,
         customerName: takeawayData?.name || deliveryData?.name || null,
         customerPhone: takeawayData?.phone || deliveryData?.phone || null,
         customerAddress: deliveryData?.address || null,
-        notes: deliveryData?.method ? `PAGO: ${deliveryData.method}` : null,
+        notes: combinedNotes,
         total: total,
         deliveryFee: deliveryFee,
         status: actionMethod === 'PENDING' ? 'PENDING' : 'COMPLETED',
@@ -311,13 +320,15 @@ function POSPageContent() {
           phone: orderData.customerPhone || "", 
           address: orderData.customerAddress || "", 
           method: "", 
-          fee: orderData.deliveryFee || 0 
+          fee: orderData.deliveryFee || 0,
+          notes: getVisibleOrderNotes(orderData.notes)
         });
       } else if (orderData.source === 'TAKEAWAY') {
         setTakeawayData({ 
           name: orderData.customerName || "", 
           phone: orderData.customerPhone || "", 
-          method: "" 
+          method: "",
+          notes: getVisibleOrderNotes(orderData.notes)
         });
       }
 
@@ -326,6 +337,29 @@ function POSPageContent() {
       alert("Error al cargar la orden para edición.");
     } finally {
       setLoading(false);
+    }
+  };
+
+  const saveOrderNotes = async (order: FullOrder) => {
+    setSavingNoteOrderId(order.id);
+    try {
+      const mergedNotes = mergeOrderNotesPreservingTags(editingNoteValue, order.notes);
+      const res = await fetch(`/api/orders/${order.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ notes: mergedNotes }),
+      });
+      if (res.ok) {
+        setEditingNoteOrderId(null);
+        setEditingNoteValue("");
+        await refreshOrders();
+      } else {
+        alert("No se pudo guardar la indicación.");
+      }
+    } catch {
+      alert("Error de conexión al guardar la indicación.");
+    } finally {
+      setSavingNoteOrderId(null);
     }
   };
 
@@ -850,14 +884,97 @@ function POSPageContent() {
                         </div>
                       </div>
 
-                      <ul className="mb-6 space-y-2 flex-1">
+                      <ul className="mb-4 space-y-2 flex-1">
                         {order.items.map((i: any) => (
-                          <li key={i.id} className="text-xs font-bold text-zinc-700 leading-snug flex justify-between">
-                            <span className="line-clamp-1">{i.quantity}x {i.product.name} <span className="text-zinc-400">({i.sizeName})</span></span>
-                            <span className="shrink-0 ml-2">${Number(i.price).toLocaleString()}</span>
+                          <li key={i.id} className="text-xs font-bold text-zinc-700 leading-snug">
+                            <div className="flex justify-between">
+                              <span className="line-clamp-1">{i.quantity}x {i.product.name} <span className="text-zinc-400">({i.sizeName})</span></span>
+                              <span className="shrink-0 ml-2">${Number(i.price).toLocaleString()}</span>
+                            </div>
+                            {i.notes && (
+                              <p className="mt-1 ml-1 pl-2 border-l-2 border-amber-400 text-[11px] font-semibold text-amber-800 bg-amber-50/70 rounded-r-md py-0.5 pr-1.5">
+                                {i.notes}
+                              </p>
+                            )}
                           </li>
                         ))}
                       </ul>
+
+                      {/* Indicaciones importantes / Notas del pedido */}
+                      {(() => {
+                        const visibleNotes = getVisibleOrderNotes(order.notes);
+                        const isEditingNote = editingNoteOrderId === order.id;
+
+                        return (
+                          <div className={`mb-4 rounded-2xl border p-3 transition-all ${
+                            visibleNotes || isEditingNote
+                              ? "bg-amber-50/90 border-amber-200"
+                              : "bg-zinc-50 border-dashed border-zinc-200"
+                          }`}>
+                            <div className="flex items-center justify-between gap-2 mb-1">
+                              <span className="flex items-center gap-1.5 text-[9px] font-black uppercase tracking-widest text-amber-700">
+                                <StickyNote size={12} />
+                                Indicaciones importantes
+                              </span>
+                              {!isEditingNote && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingNoteOrderId(order.id);
+                                    setEditingNoteValue(visibleNotes);
+                                  }}
+                                  className="flex items-center gap-1 text-[9px] font-black uppercase tracking-widest text-zinc-500 hover:text-amber-700 transition-colors"
+                                >
+                                  <Pencil size={10} />
+                                  {visibleNotes ? "Editar" : "Agregar"}
+                                </button>
+                              )}
+                            </div>
+
+                            {isEditingNote ? (
+                              <div className="space-y-2 mt-1.5">
+                                <textarea
+                                  rows={2}
+                                  autoFocus
+                                  value={editingNoteValue}
+                                  onChange={(e) => setEditingNoteValue(e.target.value)}
+                                  placeholder="Ej. Para las 12:00 PM, sin cebolla, empacar aparte..."
+                                  className="w-full bg-white border border-amber-300 rounded-xl p-2 text-xs font-semibold text-zinc-800 focus:outline-none focus:ring-2 focus:ring-amber-400/30 resize-none"
+                                />
+                                <div className="flex items-center justify-end gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingNoteOrderId(null);
+                                      setEditingNoteValue("");
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-white border border-zinc-200 text-zinc-500 text-[10px] font-black uppercase tracking-widest hover:bg-zinc-100"
+                                  >
+                                    Cancelar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={savingNoteOrderId === order.id}
+                                    onClick={() => saveOrderNotes(order)}
+                                    className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-[10px] font-black uppercase tracking-widest hover:bg-amber-700 flex items-center gap-1 disabled:opacity-50"
+                                  >
+                                    <Check size={11} />
+                                    {savingNoteOrderId === order.id ? "Guardando..." : "Guardar"}
+                                  </button>
+                                </div>
+                              </div>
+                            ) : visibleNotes ? (
+                              <p className="text-xs font-bold text-amber-950 whitespace-pre-line leading-snug">
+                                {visibleNotes}
+                              </p>
+                            ) : (
+                              <p className="text-[11px] font-medium text-zinc-400 italic">
+                                Sin indicaciones (hora programada, detalles de comida, etc.)
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })()}
 
                       <div className="border-t border-zinc-100 pt-4 mt-auto">
                         {(() => {

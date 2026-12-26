@@ -54,3 +54,32 @@ export function getWhatsAppContactUrl(params: {
 
   return `https://wa.me/${phone}`;
 }
+
+/**
+ * Strips internal system tags like "[WhatsApp: ...]" so only human-readable
+ * schedule/food/delivery indications are displayed in POS, Kitchen, and printed tickets.
+ */
+export function getVisibleOrderNotes(notes?: string | null): string {
+  if (!notes) return "";
+  return notes
+    .replace(/\n?\[WhatsApp:\s*[^\]]+\]/gi, "")
+    .trim();
+}
+
+/**
+ * Merges updated user-visible notes with any hidden "[WhatsApp: ...]" tag from originalNotes
+ * so manual edits in POS never break WhatsApp duplicate-order tracking.
+ */
+export function mergeOrderNotesPreservingTags(
+  newVisibleNotes: string,
+  originalNotes?: string | null
+): string | null {
+  const cleaned = newVisibleNotes.trim();
+  const waTagMatch = originalNotes?.match(/\[WhatsApp:\s*[^\]]+\]/i);
+  const waTag = waTagMatch ? waTagMatch[0] : "";
+
+  if (cleaned && waTag) return `${cleaned}\n${waTag}`;
+  if (cleaned) return cleaned;
+  if (waTag) return waTag;
+  return null;
+}

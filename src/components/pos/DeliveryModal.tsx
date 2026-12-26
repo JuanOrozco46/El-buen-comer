@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { X, Truck, User, Phone, MapPin, DollarSign, Smartphone } from "lucide-react";
+import { X, Truck, User, Phone, MapPin, DollarSign, Smartphone, StickyNote } from "lucide-react";
 
 interface DeliveryData {
   name: string;
@@ -9,6 +9,7 @@ interface DeliveryData {
   address: string;
   method: string;
   fee: number;
+  notes?: string;
   splitCash?: number;
   splitTransfer?: number;
 }
@@ -25,6 +26,7 @@ export function DeliveryModal({ onCancel, onConfirm }: Props) {
     address: "",
     method: "EFECTIVO", // Default
     fee: 0,
+    notes: "",
     splitCash: 0,
     splitTransfer: 0
   });
@@ -141,6 +143,20 @@ export function DeliveryModal({ onCancel, onConfirm }: Props) {
                 <Smartphone size={18} />
                 <span className="text-[10px] font-black uppercase tracking-widest">Transfe</span>
               </button>
+            </div>
+          </div>
+
+          <div className="space-y-1">
+            <label className="text-[10px] font-black uppercase tracking-widest text-zinc-500 ml-2">Indicaciones Importantes (Opcional)</label>
+            <div className="relative">
+              <StickyNote className="absolute left-4 top-4 text-zinc-400" size={18} />
+              <textarea
+                rows={2}
+                className="w-full bg-zinc-50 border border-zinc-200 rounded-2xl py-3 pl-12 pr-4 font-bold text-sm text-zinc-900 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 transition-all resize-none"
+                placeholder="Ej. Para las 12:00 PM, sin cebolla, llamar al llegar..."
+                value={data.notes || ""}
+                onChange={(e) => setData({ ...data, notes: e.target.value })}
+              />
             </div>
           </div>
 

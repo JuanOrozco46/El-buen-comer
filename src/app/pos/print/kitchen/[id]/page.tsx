@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { Loader2, Printer } from "lucide-react";
+import { getVisibleOrderNotes } from "../../../../../lib/utils";
 
 export default function KitchenPrintTicket() {
   const { id } = useParams();
@@ -170,7 +171,12 @@ export default function KitchenPrintTicket() {
                     {order.customerName && <p>CLI: {order.customerName}</p>}
                     {order.customerPhone && <p>TEL: {order.customerPhone.startsWith('57') && order.customerPhone.length > 10 ? order.customerPhone.substring(2) : order.customerPhone}</p>}
                     {order.customerAddress && <p>DIR: {order.customerAddress}</p>}
-                    {order.notes && <p className="uppercase text-black font-black">{order.notes}</p>}
+                    {getVisibleOrderNotes(order.notes) && (
+                      <div className="mt-1 p-1.5 border-2 border-black">
+                        <p className="text-[11px] font-black uppercase underline">INDICACIONES IMPORTANTES:</p>
+                        <p className="uppercase text-black font-black text-[14px] whitespace-pre-line">{getVisibleOrderNotes(order.notes)}</p>
+                      </div>
+                    )}
                     
                     {/* Financial Summary for Kitchen (Showing for all delivery/whatsapp) */}
                     {(order.source === 'DELIVERY' || order.source === 'WHATSAPP') && (
@@ -182,9 +188,17 @@ export default function KitchenPrintTicket() {
                   </div>
                 </div>
               ) : (
-                <p className="font-black text-[42px] leading-none text-center">
-                  MESA {order.table?.number || "S/N"}
-                </p>
+                <div>
+                  <p className="font-black text-[42px] leading-none text-center">
+                    MESA {order.table?.number || "S/N"}
+                  </p>
+                  {getVisibleOrderNotes(order.notes) && (
+                    <div className="mt-2 p-1.5 border-2 border-black text-left">
+                      <p className="text-[11px] font-black uppercase underline">INDICACIONES IMPORTANTES:</p>
+                      <p className="uppercase text-black font-black text-[14px] whitespace-pre-line">{getVisibleOrderNotes(order.notes)}</p>
+                    </div>
+                  )}
+                </div>
               )}
             </div>
             <p className="mt-2 font-black text-[20px]">ORDEN #{order.id}</p>
