@@ -116,6 +116,37 @@ function getAudioRejectionMessage(): string {
   return `${intro} ${action}${emoji}${closing}`;
 }
 
+/**
+ * Generates a randomized short confirmation for standalone transfer receipts (phone/in-person orders)
+ * to avoid sending identical hardcoded strings to multiple customers.
+ */
+function getReceiptConfirmationMessage(): string {
+  const cores = [
+    "Transferencia comprobada",
+    "Comprobante verificado",
+    "Pago confirmado",
+    "Transferencia recibida",
+    "Comprobante recibido",
+    "Listo, transferencia verificada",
+    "Listo, comprobante recibido",
+    "Recibido el comprobante",
+  ];
+  const suffixes = [
+    "",
+    ", gracias",
+    ", ¡muchas gracias!",
+    ". ¡Gracias!",
+    ", todo en orden",
+    ", perfecto",
+  ];
+  const emojis = [" ✅", " 👍", " 🙏", " 😊", ""];
+
+  const c = cores[Math.floor(Math.random() * cores.length)];
+  const s = suffixes[Math.floor(Math.random() * suffixes.length)];
+  const e = emojis[Math.floor(Math.random() * emojis.length)];
+  return `${c}${s}${e}`;
+}
+
 // Throttling for admin alerts to avoid spam
 let lastAlertTimestamp = 0;
 const ALERT_COOLDOWN = 1000 * 60 * 15; // 15 minutes
@@ -124,7 +155,8 @@ const ALERT_COOLDOWN = 1000 * 60 * 15; // 15 minutes
 // This prevents the bot from responding to multiple users at the exact same instant
 let lastGlobalReplyTime = 0;
 const MIN_INTER_USER_DELAY = 3000; // Minimum 3s between replies to different users
-const MIN_REPLY_DELAY = 8500; // Wait 8.5 seconds to group messages from the same user (anti-spam protection)
+const MIN_REPLY_DELAY_MIN = 7500; // Randomized 7.5s-10.5s grouping window (anti-spam/human jitter)
+const MIN_REPLY_DELAY_MAX = 10500;
 
 // Panic mode rate limiter: sliding window of reply timestamps
 // Prevents mass-sending rejection messages that could trigger WhatsApp spam detection
@@ -488,9 +520,12 @@ export async function POST(req: Request) {
       if (lockAcquired.count === 0) return;
 
     try {
-      // --- MESSAGE GROUPING: Wait before picking up buffer items ---
-      console.log(`[WhatsApp Bot] Buffering messages: waiting ${MIN_REPLY_DELAY}ms for ${senderPhone} to group messages...`);
-      await new Promise(r => setTimeout(r, MIN_REPLY_DELAY));
+      // --- MESSAGE GROUPING: Wait before picking up buffer items (with human jitter) ---
+      const groupingDelay =
+        Math.floor(Math.random() * (MIN_REPLY_DELAY_MAX - MIN_REPLY_DELAY_MIN + 1)) +
+        MIN_REPLY_DELAY_MIN;
+      console.log(`[WhatsApp Bot] Buffering messages: waiting ${groupingDelay}ms for ${senderPhone} to group messages...`);
+      await new Promise(r => setTimeout(r, groupingDelay));
 
       let isFirstIteration = true;
       let loops = 0;
@@ -619,15 +654,28 @@ export async function POST(req: Request) {
         const hasPendingWhatsAppOrder = Boolean(historyState.pendingDraftOrderData);
 
         if (isOnlyReceipt && !isFreshConversation && !hasPendingWhatsAppOrder) {
-          console.log(`[WhatsApp Bot] Detected receipt only (Phone order) for ${senderPhone}. Sending short confirmation.`);
-          await sendTypingIndicator(remoteJid, 2000);
-          await new Promise(r => setTimeout(r, 2000));
-          await sendWhatsAppMessage(remoteJid, "Transferencia comprobada. ✅");
+          console.log(`[WhatsApp Bot] Detected receipt only (Phone order) for ${senderPhone}. Sending varied short confirmation.`);
+
+          // Respect global inter-user queue before replying
+          const nowReceipt = Date.now();
+          const sinceLastGlobal = nowReceipt - lastGlobalReplyTime;
+          if (sinceLastGlobal < MIN_INTER_USER_DELAY) {
+            const queueWait = MIN_INTER_USER_DELAY - sinceLastGlobal + Math.floor(Math.random() * 2000);
+            console.log(`[WhatsApp Bot] Global queue (receipt): waiting ${queueWait}ms before replying to ${senderPhone}`);
+            await new Promise(r => setTimeout(r, queueWait));
+          }
+
+          const receiptReply = getReceiptConfirmationMessage();
+          const receiptTypingMs = Math.floor(Math.random() * 1700) + 1800; // 1.8s-3.5s
+          await sendTypingIndicator(remoteJid, receiptTypingMs);
+          await new Promise(r => setTimeout(r, receiptTypingMs));
+          await sendWhatsAppMessage(remoteJid, receiptReply);
+          lastGlobalReplyTime = Date.now();
 
           const shortHistory = JSON.parse(JSON.stringify([
             ...history.slice(-5), // Keep a bit of context but add the receipt event
             { role: "user", text: "[Imagen de transferencia - Pedido Externo]" },
-            { role: "model", text: JSON.stringify({ intent: "chat", replyText: "Transferencia comprobada. ✅" }) }
+            { role: "model", text: JSON.stringify({ intent: "chat", replyText: receiptReply }) }
           ]));
           await prisma.whatsAppChat.update({ where: { phone: senderPhone }, data: { history: shortHistory, updatedAt: new Date(), isProcessing: false } });
           await (prisma as any).whatsAppMessageBuffer.deleteMany({ where: { id: { in: itemIds } } });
@@ -806,7 +854,7 @@ CÁLCULO DE TOTALES Y BARRIOS DESCONOCIDOS (placeholder obligatorio):
 11. **CAMBIOS**: Solo primeros 5 min. Si pasa, di que ya entró a preparación.
 12. **ENVÍO DE MENÚ ("send_menu")**: Si el cliente pide el menú y decides usar el intent "send_menu", el sistema adjuntará AUTOMÁTICAMENTE una imagen bonita del menú. Por lo tanto, bajo NINGUNA CIRCUNSTANCIA escribas los platos o precios in the 'replyText'. Tu 'replyText' debe ser únicamente una frase corta como: "¡Claro! Aquí te comparto nuestro menú 👇".
 13. **RESTRICCIÓN DE ORDEN**: NUNCA uses el intent "order" si faltan datos obligatorios para el pedido (Nombre del cliente, Teléfono de contacto, Dirección/Barrio exacto SI ES DOMICILIO, definición clara de los productos y tamaños, o la confirmación/imagen de pago según corresponda). Si falta CUALQUIER DATO (especialmente el nombre o el teléfono) o aún no se ha confirmado el pago/entrega, usa el intent "chat" y PIDE los datos faltantes. Sin nombre y sin teléfono NO se puede pasar el pedido a cocina.
-14. **PAGOS AISLADOS (PEDIDOS EXTERNOS)**: Si un cliente envía un comprobante de pago (imagen) junto con un texto corto (ej. "pago pedido Ruth", "transferencia comprobada") y NO hace un pedido explícito de comida en ese mensaje, significa que el pedido ya se tomó por teléfono o en persona. Tu única respuesta debe ser: "Transferencia comprobada. ✅" (intent: "chat"). NUNCA preguntes qué pidieron ni a dónde se envía, asume que ya tenemos esos datos.
+14. **PAGOS AISLADOS (PEDIDOS EXTERNOS)**: Si un cliente envía un comprobante de pago (imagen) junto con un texto corto (ej. "pago pedido Ruth", "transferencia comprobada") y NO hace un pedido explícito de comida en ese mensaje, significa que el pedido ya se tomó por teléfono o en persona. Responde súper breve confirmando el comprobante con intent "chat" y VARIANDO siempre las palabras por anti-spam (ej: "Transferencia comprobada ✅", "Comprobante recibido, gracias 👍", "Pago verificado ✅", "Listo, transferencia recibida 🙏"). NUNCA preguntes qué pidieron ni a dónde se envía, asume que ya tenemos esos datos.
 15. **TIEMPO DE ESPERA Y DEMORA (SOLO CUANDO EL CLIENTE PREGUNTE)**: Si el cliente pregunta explícitamente cuánto demora el pedido, cuánto se tardan o cuál es el tiempo de espera, indícale amablemente que el tiempo estimado tanto para domicilio como para recoger es **${deliveryTimeText}**. Recuerda variar la estructura y palabras de tu respuesta para mantener naturalidad y evitar ser bloqueado por repetición.
 16. **SERVICIO A LA MESA Y ATENCIÓN EN EL LOCAL**:
    - El restaurante SÍ cuenta con servicio a la mesa.
@@ -1592,9 +1640,9 @@ FORMATO DE SALIDA (ESTRICTO JSON):
 
               if (i < messageChunks.length - 1) {
                 const chunkDelay = Math.floor(Math.random() * 2500) + 1000;
-                console.log(`[WhatsApp Bot] Fragmentation delay: waiting ${chunkDelay}ms before next chunk for ${senderPhone}`);
+                console.log(`[WhatsApp Bot] Fragmentation delay: typing & waiting ${chunkDelay}ms before next chunk for ${senderPhone}`);
+                await sendTypingIndicator(remoteJid, chunkDelay + 400);
                 await new Promise(r => setTimeout(r, chunkDelay));
-                await sendTypingIndicator(remoteJid, chunkDelay + 800);
 
                 const intraChunkBuffer = await (prisma as any).whatsAppMessageBuffer.findMany({ where: { phone: senderPhone } });
                 if (intraChunkBuffer.some((b: any) => !itemIds.includes(b.id))) {

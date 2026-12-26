@@ -218,7 +218,7 @@ export async function sendWhatsAppMedia(to: string, mediaUrl?: string, caption?:
             caption: caption || "",
             media: finalUrl,
             options: {
-              delay: 500,
+              delay: Math.floor(Math.random() * 800) + 400, // 400-1200ms human jitter
               presence: "composing",
             }
           }),
