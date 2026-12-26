@@ -41,7 +41,7 @@ export function extractCallableWhatsAppPhone(
 
 /**
  * Builds a direct WhatsApp chat URL (wa.me) for contacting a customer manually from POS or Admin.
- * Pre-fills a polite greeting in the composer without sending automatically.
+ * Opens the chat directly without pre-filling any text.
  */
 export function getWhatsAppContactUrl(params: {
   customerPhone?: string | null;
@@ -52,14 +52,5 @@ export function getWhatsAppContactUrl(params: {
   const phone = extractCallableWhatsAppPhone(params.customerPhone, params.notes);
   if (!phone) return null;
 
-  const cleanName = (params.customerName || "")
-    .replace(/^Recoger\s*-\s*/i, "")
-    .replace(/^WA:\s*/i, "")
-    .trim();
-
-  const greeting = `Hola${cleanName ? ` ${cleanName}` : ""}, te escribimos de El Buen Comer${
-    params.orderId ? ` sobre tu pedido #${params.orderId}` : ""
-  }.`;
-
-  return `https://wa.me/${phone}?text=${encodeURIComponent(greeting)}`;
+  return `https://wa.me/${phone}`;
 }
