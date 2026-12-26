@@ -128,7 +128,7 @@ export default function SettingsPage() {
       const res = await fetch("/api/admin/whatsapp", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rejectCall: enable, appUrl: window.location.origin }),
+        body: JSON.stringify({ enableCallNotice: enable, appUrl: window.location.origin }),
       });
       const data = await res.json();
       if (data.success) {
@@ -136,14 +136,14 @@ export default function SettingsPage() {
         setWaCallWebhook(Boolean(data.callWebhookEnabled));
         alert(
           enable
-            ? "✅ Rechazo automático de llamadas activado (sin reiniciar la conexión de WhatsApp)."
-            : "Rechazo automático de llamadas desactivado."
+            ? "✅ Aviso automático de llamadas (Modo Sigiloso) activado sin reiniciar WhatsApp."
+            : "Aviso automático de llamadas desactivado."
         );
       } else {
         alert(`Error: ${data.error || "No se pudo actualizar la configuración de llamadas."}`);
       }
     } catch {
-      alert("Error de conexión al configurar el rechazo de llamadas.");
+      alert("Error de conexión al configurar el aviso de llamadas.");
     } finally {
       setWaUpdatingCalls(false);
     }
@@ -742,12 +742,12 @@ EVOLUTION_INSTANCE_NAME=arroceria`}
                   </div>
                 )}
 
-                {/* Automatic Call Rejection (Anti-Blocking) */}
+                {/* Automatic Call Notice — Stealth Mode (Option B, No Instant Hangup) */}
                 {waStatus !== "NOT_CONFIGURED" && (
                   <div className="mt-8 pt-8 border-t border-zinc-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                     <div className="flex items-start gap-4">
                       <div className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 border ${
-                        waRejectCalls && waCallWebhook
+                        waCallWebhook && !waRejectCalls
                           ? "bg-emerald-50 text-emerald-600 border-emerald-100"
                           : "bg-zinc-100 text-zinc-500 border-zinc-200"
                       }`}>
@@ -756,33 +756,33 @@ EVOLUTION_INSTANCE_NAME=arroceria`}
                       <div>
                         <div className="flex items-center gap-2 flex-wrap">
                           <p className="font-black text-zinc-900 uppercase tracking-widest text-xs">
-                            Rechazo Automático de Llamadas
+                            Aviso Automático de Llamadas (Modo Sigiloso)
                           </p>
                           <span className={`px-2.5 py-0.5 rounded-lg text-[9px] font-black uppercase tracking-widest ${
-                            waRejectCalls && waCallWebhook
+                            waCallWebhook && !waRejectCalls
                               ? "bg-emerald-50 text-emerald-600 border border-emerald-200"
                               : "bg-amber-50 text-amber-600 border border-amber-200"
                           }`}>
-                            {waRejectCalls && waCallWebhook ? "Activo" : "Pendiente activar"}
+                            {waCallWebhook && !waRejectCalls ? "Activo (Sin colgar)" : "Pendiente activar"}
                           </span>
                         </div>
                         <p className="text-xs text-zinc-500 font-medium mt-1 max-w-lg">
-                          Cuelga automáticamente las llamadas de WhatsApp y envía un aviso educado y aleatorio indicando que solo atendemos pedidos escritos (máx. 1 aviso cada 15 min por cliente, con retraso humano y sin reiniciar WhatsApp).
+                          No cuelga mecánicamente por API (cero señal de bot). Espera 12–18 s y envía un aviso educado y aleatorio indicando que solo tomamos pedidos escritos por WhatsApp (máx. 1 cada 15 min por cliente; se cancela si alguien contesta o el cliente escribe antes). Tip: en el celular activa WhatsApp → Privacidad → Llamadas → Silenciar desconocidos.
                         </p>
                       </div>
                     </div>
                     <button
-                      onClick={() => handleToggleCallRejection(!(waRejectCalls && waCallWebhook))}
+                      onClick={() => handleToggleCallRejection(!(waCallWebhook && !waRejectCalls))}
                       disabled={waUpdatingCalls}
                       className={`shrink-0 px-6 py-4 rounded-2xl font-black text-[10px] uppercase tracking-widest transition-all active:scale-95 disabled:opacity-50 ${
-                        waRejectCalls && waCallWebhook
+                        waCallWebhook && !waRejectCalls
                           ? "bg-zinc-100 text-zinc-600 hover:bg-zinc-200"
                           : "bg-emerald-600 text-white hover:bg-emerald-500 shadow-lg shadow-emerald-600/20"
                       }`}
                     >
                       {waUpdatingCalls
                         ? "Aplicando..."
-                        : waRejectCalls && waCallWebhook
+                        : waCallWebhook && !waRejectCalls
                         ? "Desactivar"
                         : "Activar Ahora"}
                     </button>

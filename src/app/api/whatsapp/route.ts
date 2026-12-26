@@ -175,16 +175,27 @@ const userMessageTimestamps: Record<string, number[]> = {};
 const NORMAL_MAX_MESSAGES_PER_WINDOW = 8; // Max messages per user in window
 const NORMAL_RATE_WINDOW = 2 * 60 * 1000; // 2-minute sliding window
 
-// Call rejection anti-blocking protections:
-// - Idempotency cache by callId (prevents duplicate replies across offer/reject events)
+// Call notice anti-blocking protections (Stealth Mode — Option B: no instant API hangup):
+// - Idempotency cache by callId (prevents duplicate replies across offer/timeout events)
+// - Tracks manually answered callIds so if a human picks up, the bot aborts sending the notice
 // - 15-minute per-user cooldown (also checked against DB history for serverless consistency)
 // - Global max 8 call replies/min so spam call waves never trigger a WhatsApp ban
 const processedCallIds = new Map<string, number>();
+const answeredCallIds = new Map<string, number>();
 const CALL_ID_TTL_MS = 15 * 60 * 1000;
 const CALL_USER_COOLDOWN_MS = 15 * 60 * 1000;
 const CALL_MAX_REPLIES_PER_MINUTE = 8;
 let callReplyTimestamps: number[] = [];
 const userCallLastReply: Record<string, number> = {};
+
+function markAnsweredCallId(callId: string | undefined | null): void {
+  if (!callId) return;
+  const now = Date.now();
+  for (const [id, ts] of answeredCallIds.entries()) {
+    if (now - ts > CALL_ID_TTL_MS) answeredCallIds.delete(id);
+  }
+  answeredCallIds.set(callId, now);
+}
 
 function isDuplicateCallId(callId: string | undefined | null): boolean {
   if (!callId) return false;
@@ -406,11 +417,19 @@ export async function POST(req: Request) {
     return NextResponse.json({ status: "ok" }, { status: 200 });
   }
 
-  // === INCOMING WHATSAPP CALL HANDLER (ANTI-BLOCKING) ===
-  // Evolution API hangs up immediately via rejectCall:true (with msgCall:"" empty),
-  // and this webhook sends ONE polite, varied, human-timed message per caller every 15 min.
+  // === INCOMING WHATSAPP CALL HANDLER (STEALTH ANTI-BLOCKING — OPTION B) ===
+  // Does NOT hang up automatically via API (zero robotic hangup fingerprint).
+  // Waits a natural 12-18s delay, aborts if a human picked up or if the caller already texted,
+  // and sends ONE polite, varied message per caller every 15 min with typing indicator.
   const incomingCall = extractIncomingCallEvent(body);
   if (incomingCall) {
+    // If a human manually answered the call on the phone, record it so any pending reply aborts
+    if (incomingCall.status === "accept") {
+      markAnsweredCallId(incomingCall.callId);
+      console.log(`[WhatsApp Call] Call answered manually (callId=${incomingCall.callId}). Aborting auto-notice.`);
+      return NextResponse.json({ status: "ok" }, { status: 200 });
+    }
+
     if (!shouldRespondToCallEvent(incomingCall)) {
       console.log(
         `[WhatsApp Call] Ignored call event (status=${incomingCall.status}, group=${incomingCall.isGroup}, offline=${incomingCall.offline})`
@@ -459,18 +478,35 @@ export async function POST(req: Request) {
         // Mark cooldown early to avoid parallel redial race within same container
         userCallLastReply[callSenderPhone] = nowMs;
 
-        // 4. Check current restaurant status (panic / schedule) to keep message accurate
+        // 4. Natural stealth wait (12s - 18s) so we never react instantaneously like a bot
+        const stealthWaitMs = Math.floor(Math.random() * 6000) + 12000;
+        console.log(`[WhatsApp Call] Stealth mode: waiting ${stealthWaitMs}ms before checking & replying to ${callSenderPhone}...`);
+        await new Promise((r) => setTimeout(r, stealthWaitMs));
+
+        // 4b. Abort if a human answered the call during the wait
+        if (answeredCallIds.has(incomingCall.callId)) {
+          console.log(`[WhatsApp Call] Call ${incomingCall.callId} was answered manually during wait. Skipping notice.`);
+          delete userCallLastReply[callSenderPhone];
+          return;
+        }
+
+        // 4c. Abort if the customer already started writing a text message in the meantime
+        const pendingTextFromCaller = await (prisma as any).whatsAppMessageBuffer.findFirst({
+          where: { phone: callSenderPhone },
+        });
+        if (pendingTextFromCaller) {
+          console.log(`[WhatsApp Call] Caller ${callSenderPhone} already sent a text message. Letting normal bot handle it.`);
+          delete userCallLastReply[callSenderPhone];
+          return;
+        }
+
+        // 5. Check current restaurant status (panic / schedule) to keep message accurate
         const { settings: globalSettings, timeInfo } = await getOrUpdateGlobalSettings();
         const isClosed = timeInfo.timeValue < 10 || timeInfo.timeValue >= 18.5;
         const replyText = getCallRejectionMessage({
           isPanicModeActive: Boolean(globalSettings?.isPanicModeActive),
           isClosed,
         });
-
-        // 5. Human-like pause after call hangup (3.0s - 6.0s)
-        const postHangupDelay = Math.floor(Math.random() * 3000) + 3000;
-        console.log(`[WhatsApp Call] Waiting ${postHangupDelay}ms after hangup before typing to ${callSenderPhone}...`);
-        await new Promise((r) => setTimeout(r, postHangupDelay));
 
         // 6. Respect global inter-user queue
         const nowQueue = Date.now();
@@ -501,7 +537,7 @@ export async function POST(req: Request) {
             JSON.stringify(
               [
                 ...currentHistory,
-                { role: "user", text: "[El cliente intentó hacer una llamada por WhatsApp (rechazada automáticamente)]" },
+                { role: "user", text: "[El cliente intentó hacer una llamada por WhatsApp (no contestada)]" },
                 {
                   role: "model",
                   text: JSON.stringify({
@@ -517,7 +553,7 @@ export async function POST(req: Request) {
             where: { phone: callSenderPhone },
             data: { history: updatedHistory, updatedAt: new Date() },
           });
-          console.log(`[WhatsApp Call] Polite rejection sent and logged for ${callSenderPhone}`);
+          console.log(`[WhatsApp Call] Stealth polite notice sent and logged for ${callSenderPhone}`);
         }
       } catch (callErr: any) {
         console.error(`[WhatsApp Call] Error handling incoming call from ${callSenderPhone}:`, callErr.message);

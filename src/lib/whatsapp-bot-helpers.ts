@@ -684,13 +684,13 @@ export function extractIncomingCallEvent(body: any): ExtractedCallEvent | null {
 }
 
 /**
- * Returns true if the call status represents an incoming ring/rejection we should handle
- * (ignores terminate, timeout, accept, and offline missed calls).
+ * Returns true if the call status represents an incoming missed/ringing call we should handle
+ * in stealth mode (ignores terminate, accept, reject, and offline missed calls).
  */
 export function shouldRespondToCallEvent(call: ExtractedCallEvent): boolean {
   if (call.isGroup) return false;
   if (call.offline) return false;
-  return call.status === "offer" || call.status === "ringing" || call.status === "reject";
+  return call.status === "offer" || call.status === "ringing" || call.status === "timeout";
 }
 
 /**

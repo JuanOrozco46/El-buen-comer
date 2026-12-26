@@ -6,14 +6,14 @@ const EVOLUTION_API_URL = process.env.EVOLUTION_API_URL;
 const EVOLUTION_API_KEY = process.env.EVOLUTION_API_KEY;
 const EVOLUTION_INSTANCE_NAME = process.env.EVOLUTION_INSTANCE_NAME || "Arroceria";
 
-async function configureCallRejectionAndWebhook(params: {
+async function configureCallNoticeAndWebhook(params: {
   baseUrl: string;
   apiKey: string;
   instanceName: string;
-  rejectCall: boolean;
+  enableCallNotice: boolean;
   appUrl?: string;
 }) {
-  const { baseUrl, apiKey, instanceName, rejectCall, appUrl } = params;
+  const { baseUrl, apiKey, instanceName, enableCallNotice, appUrl } = params;
   const headers = {
     "Content-Type": "application/json",
     apikey: apiKey,
@@ -34,11 +34,11 @@ async function configureCallRejectionAndWebhook(params: {
     // Use safe defaults below
   }
 
-  // IMPORTANT ANTI-BLOCKING: msgCall MUST be empty ("") so Evolution API hangs up
-  // silently without sending a static robotic text at 0ms. Our /api/whatsapp webhook
-  // handles the polite, varied, rate-limited message with human delays.
+  // STEALTH ANTI-BLOCKING (Option B):
+  // Keep rejectCall: false and msgCall: "" so WhatsApp NEVER sees an instant robotic hangup.
+  // Our /api/whatsapp webhook listens to CALL events, waits 12-18s, and sends a varied human reply.
   const settingsPayload = {
-    rejectCall,
+    rejectCall: false,
     msgCall: "",
     groupsIgnore: currentSettings.groupsIgnore ?? true,
     alwaysOnline: currentSettings.alwaysOnline ?? false,
@@ -95,9 +95,9 @@ async function configureCallRejectionAndWebhook(params: {
     new Set([
       ...existingEvents.filter((e) => typeof e === "string" && e.length > 0),
       "MESSAGES_UPSERT",
-      ...(rejectCall ? ["CALL"] : []),
+      ...(enableCallNotice ? ["CALL"] : []),
     ])
-  ).filter((e) => (rejectCall ? true : e.toUpperCase() !== "CALL"));
+  ).filter((e) => (enableCallNotice ? true : e.toUpperCase() !== "CALL"));
 
   let webhookUpdated = false;
   let webhookError = "";
@@ -302,14 +302,14 @@ export async function POST(req: Request) {
       );
     }
 
-    // 2. Auto-configure webhook (MESSAGES_UPSERT + CALL) and anti-blocking call rejection (rejectCall: true, msgCall: "")
+    // 2. Auto-configure webhook (MESSAGES_UPSERT + CALL) in stealth mode (rejectCall: false, msgCall: "")
     const body = await req.json().catch(() => ({}));
     const appUrl = body.appUrl || process.env.NEXT_PUBLIC_APP_URL || "http://localhost:3000";
-    const configResult = await configureCallRejectionAndWebhook({
+    const configResult = await configureCallNoticeAndWebhook({
       baseUrl,
       apiKey: EVOLUTION_API_KEY,
       instanceName: EVOLUTION_INSTANCE_NAME,
-      rejectCall: true,
+      enableCallNotice: true,
       appUrl,
     });
 
@@ -317,10 +317,10 @@ export async function POST(req: Request) {
       success: true,
       instanceCreated: created,
       webhookConfigured: configResult.webhookUpdated,
-      callRejectionConfigured: configResult.settingsUpdated,
+      callNoticeConfigured: configResult.webhookUpdated,
       webhookUrl: configResult.webhookUrl,
       message: configResult.webhookUpdated
-        ? "Instancia inicializada, webhook y rechazo automático de llamadas configurados."
+        ? "Instancia inicializada, webhook y aviso automático de llamadas (modo sigiloso) configurados."
         : "Instancia creada pero no se pudo configurar el webhook automáticamente.",
     });
   } catch (error: any) {
@@ -331,7 +331,8 @@ export async function POST(req: Request) {
 
 /**
  * PATCH /api/admin/whatsapp
- * Safely updates call-rejection settings (rejectCall + CALL webhook event) WITHOUT touching or restarting the WhatsApp socket.
+ * Safely updates stealth call-notice settings (rejectCall: false + CALL webhook event)
+ * WITHOUT touching or restarting the WhatsApp socket.
  */
 export async function PATCH(req: Request) {
   try {
@@ -348,14 +349,19 @@ export async function PATCH(req: Request) {
     }
 
     const body = await req.json().catch(() => ({}));
-    const rejectCall = typeof body.rejectCall === "boolean" ? body.rejectCall : true;
+    const enableCallNotice =
+      typeof body.enableCallNotice === "boolean"
+        ? body.enableCallNotice
+        : typeof body.rejectCall === "boolean"
+          ? body.rejectCall
+          : true;
     const baseUrl = EVOLUTION_API_URL.replace(/\/$/, "");
 
-    const result = await configureCallRejectionAndWebhook({
+    const result = await configureCallNoticeAndWebhook({
       baseUrl,
       apiKey: EVOLUTION_API_KEY,
       instanceName: EVOLUTION_INSTANCE_NAME,
-      rejectCall,
+      enableCallNotice,
       appUrl: body.appUrl,
     });
 
@@ -371,8 +377,8 @@ export async function PATCH(req: Request) {
 
     return NextResponse.json({
       success: true,
-      rejectCallEnabled: rejectCall && result.settingsUpdated,
-      callWebhookEnabled: rejectCall && result.webhookUpdated,
+      rejectCallEnabled: false,
+      callWebhookEnabled: enableCallNotice && result.webhookUpdated,
       ...result,
     });
   } catch (error: any) {
