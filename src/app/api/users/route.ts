@@ -3,6 +3,7 @@ import prisma from '../../../lib/prisma';
 import { getServerSession } from "next-auth";
 import { authOptions } from "../../../lib/auth";
 import bcrypt from 'bcrypt';
+import { isHiddenSuperAdmin } from '../../../lib/superadmin';
 
 export async function POST(req: Request) {
   try {
@@ -12,6 +13,10 @@ export async function POST(req: Request) {
     }
 
     const { userName, name, role, password } = await req.json();
+
+    if (isHiddenSuperAdmin(userName)) {
+      return NextResponse.json({ error: "Este nombre de usuario está reservado." }, { status: 400 });
+    }
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
@@ -47,7 +52,9 @@ export async function GET() {
       orderBy: { createdAt: 'desc' }
     });
 
-    return NextResponse.json(users);
+    const visibleUsers = users.filter((u) => !isHiddenSuperAdmin(u.userName));
+
+    return NextResponse.json(visibleUsers);
   } catch (error: any) {
     return NextResponse.json({ error: error.message }, { status: 500 });
   }

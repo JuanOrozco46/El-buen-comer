@@ -3,6 +3,7 @@ import prisma from '../../../../lib/prisma';
 import { getServerSession } from "next-auth";
 import { authOptions } from "../../../../lib/auth";
 import bcrypt from 'bcrypt';
+import { isHiddenSuperAdmin, getHiddenSuperAdminUsernames } from '../../../../lib/superadmin';
 
 export async function DELETE(req: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
@@ -20,6 +21,19 @@ export async function DELETE(req: Request, { params }: { params: Promise<{ id: s
       return NextResponse.json({ error: "No puedes eliminar tu propio usuario administrador" }, { status: 400 });
     }
 
+    const targetUser = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, userName: true }
+    });
+    if (!targetUser) {
+      return NextResponse.json({ error: "Usuario no encontrado" }, { status: 404 });
+    }
+    if (isHiddenSuperAdmin(targetUser.userName)) {
+      return NextResponse.json({ error: "No autorizado" }, { status: 403 });
+    }
+
+    const hiddenUsernames = getHiddenSuperAdminUsernames();
+
     await prisma.$transaction(async (tx) => {
       // 1. Clear activeWaiterId if this user is currently set as the active waiter
       await tx.globalSettings.updateMany({
@@ -27,15 +41,18 @@ export async function DELETE(req: Request, { params }: { params: Promise<{ id: s
         data: { activeWaiterId: null }
       });
 
-      // 2. Reassign historical orders to an admin user so sales history is preserved
+      // 2. Reassign historical orders to a visible admin user so sales history is preserved
       const targetAdmin = !isNaN(currentAdminId)
         ? await tx.user.findUnique({ where: { id: currentAdminId } })
         : null;
-      const fallbackUser = targetAdmin || await tx.user.findFirst({
-        where: { id: { not: userId }, role: 'ADMIN' },
+      const visibleTargetAdmin =
+        targetAdmin && !isHiddenSuperAdmin(targetAdmin.userName) ? targetAdmin : null;
+
+      const fallbackUser = visibleTargetAdmin || await tx.user.findFirst({
+        where: { id: { not: userId }, role: 'ADMIN', userName: { notIn: hiddenUsernames } },
         orderBy: { id: 'asc' }
       }) || await tx.user.findFirst({
-        where: { id: { not: userId } },
+        where: { id: { not: userId }, userName: { notIn: hiddenUsernames } },
         orderBy: { id: 'asc' }
       });
 
@@ -70,6 +87,17 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
 
     const { password } = await req.json();
     if (!password) return NextResponse.json({ error: "Password required" }, { status: 400 });
+
+    const targetUser = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, userName: true }
+    });
+    if (!targetUser) {
+      return NextResponse.json({ error: "Usuario no encontrado" }, { status: 404 });
+    }
+    if (isHiddenSuperAdmin(targetUser.userName) && !isHiddenSuperAdmin(session.user.email)) {
+      return NextResponse.json({ error: "No autorizado" }, { status: 403 });
+    }
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
